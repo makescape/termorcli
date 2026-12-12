@@ -542,7 +542,11 @@ def check(error):
             resumed = len(output)
             os.write(master, b'\x07')
             until(lambda: output.count(b'\x1b[?1049h') == 2 and b'fixture-draft' in output[resumed:])
+            before_quit = len(output)
             os.write(master, b'\x15/quit\r')
+            until(lambda: b'orcli?' in output[before_quit:] and b'confirm' in output[before_quit:])
+            assert process.poll() is None
+            os.write(master, b'\r')
         until(lambda: process.poll() is not None)
         drain(0.10)
         assert (process.returncode != 0) == error, bytes(output)[-3000:]

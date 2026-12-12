@@ -847,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_quick_list_on_a_low_terminal_shows_its_selected_row_and_a_track() {
+    fn a_long_engine_modal_keeps_the_selected_row_visible_on_a_low_terminal() {
         let (tx, _) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
@@ -863,33 +863,22 @@ mod tests {
         for size in [(80, 13), (80, 24)] {
             let rows = screen(&mut app, size.0, size.1);
             assert!(
-                rows.iter().any(|row| row.contains("❯ ")),
+                has(&rows, "┌─ Moteur") && has(&rows, "[✗]"),
                 "{size:?}: {rows:#?}"
             );
-            assert!(
-                has(&rows, "Moteur  › tape pour filtrer"),
-                "{size:?}: {rows:#?}"
-            );
-            assert!(
-                footer_row(&rows).trim().starts_with("↑↓:déplacer"),
-                "{size:?}: {rows:#?}"
-            );
+            assert!(has(&rows, "chercher :"), "{rows:#?}");
+            assert!(has(&rows, "Entrée choisir  |  Échap fermer"), "{rows:#?}");
+            let buffer = frame(&mut app, size.0, size.1);
+            let at = locate(&buffer, "◆ Moteur 0").unwrap();
+            assert_eq!(buffer[at].bg, theme::SELECTED_BG);
         }
-        // Longer than its rows: a track in its last column, its thumb FAINT at the top.
-        let buffer = frame(&mut app, 80, 24);
-        let (_, y) = locate(&buffer, "Moteur  ›").unwrap();
-        let right = 80 - 3;
-        assert_eq!(buffer[(right, y + 1)].bg, theme::FAINT);
-        let last = (y + 2..24)
-            .find(|&row| buffer[(right, row)].symbol() == "─")
-            .unwrap();
-        assert_eq!(buffer[(right, last - 1)].bg, theme::PANEL);
-        // Moved to the end: the selected row stays in view.
         for _ in 0..12 {
             press(&mut app, KeyCode::Down);
         }
-        let rows = screen(&mut app, 80, 13);
-        assert!(has(&rows, "❯ "), "{rows:#?}");
+        let buffer = frame(&mut app, 80, 13);
+        assert!(locate(&buffer, "◆ Moteur 0").is_none());
+        let at = locate(&buffer, "◆ Moteur 12").unwrap();
+        assert_eq!(buffer[at].bg, theme::SELECTED_BG);
     }
 
     #[test]
@@ -2009,7 +1998,10 @@ mod tests {
         std::fs::write(&path, "invalid").unwrap();
         open(&mut app, "/config");
         press(&mut app, KeyCode::Enter);
-        assert!(app.flash_text().unwrap().contains("config.json"));
+        assert!(
+            matches!(&app.dialog, Some(dialog::Dialog::Notice { message, .. }) if message.contains("config.json"))
+        );
+        assert!(has(&screen(&mut app, 100, 26), "[✗]"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid");
         assert_eq!(app.settings.chrome.composer_context, Some(true));
     }
@@ -2566,6 +2558,9 @@ mod tests {
         assert_eq!(app.title.as_deref(), Some("Titre du sélecteur"));
         type_text(&mut app, "/renommer Le nouveau titre");
         press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Titre du sélecteur"));
+        assert!(has(&screen(&mut app, 120, 26), "› Le nouveau titre"));
+        press(&mut app, KeyCode::Enter);
         assert!(has(&screen(&mut app, 120, 26), "Le nouveau titre"));
         assert!(epilogue(&app).unwrap().contains("Le nouveau titre"));
         assert_eq!(
@@ -2691,6 +2686,9 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.title.as_deref(), Some("Nouveau titre"));
         type_text(&mut app, "/renommer Dernier titre");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Nouveau titre"));
+        assert!(has(&screen(&mut app, 120, 26), "› Dernier titre"));
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.sent.borrow().last().unwrap(),
@@ -3030,6 +3028,9 @@ mod tests {
                 for ch in "/engine openrouter".chars() {
                     press(&mut app, KeyCode::Char(ch));
                 }
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+                    if picker.chosen().is_some_and(|choice| choice.id == "openrouter")));
                 press(&mut app, KeyCode::Enter);
                 let Some(Dialog::Picker(picker)) = &app.dialog else {
                     panic!("expected OpenRouter catalog picker");
@@ -3531,13 +3532,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_uses_the_last_finished_answer_and_flashes_when_there_is_none() {
+    fn copy_offers_the_last_finished_answer_or_explains_why_it_is_missing() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         type_text(&mut app, "/copy");
         press(&mut app, KeyCode::Enter);
         assert!(has(&screen(&mut app, 80, 20), "aucune réponse à copier"));
         assert!(app.copy.borrow().is_none());
+        press(&mut app, KeyCode::Esc);
 
         app.transcript.push(Item::Assistant {
             text: "**Réponse achevée**\n\n- premier point".into(),
@@ -3553,6 +3555,9 @@ mod tests {
         app.busy = true;
         type_text(&mut app, "/copier");
         press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 80, 20), "réponse entière"));
+        assert!(app.copy.borrow().is_none());
+        press(&mut app, KeyCode::Enter);
         assert!(app.dialog.is_none());
         assert_eq!(
             app.copy.borrow_mut().take().as_deref(),
@@ -3567,6 +3572,9 @@ mod tests {
         );
         app.busy = false;
         type_text(&mut app, "/copy");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 80, 20), "réponse entière"));
+        assert!(app.copy.borrow().is_none());
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.copy.borrow_mut().take().as_deref(),
@@ -4012,10 +4020,8 @@ mod tests {
             press(app, KeyCode::Enter);
         };
         command(&mut app, "/annuler");
-        assert!(app
-            .flash_text()
-            .unwrap()
-            .contains("harness est trop ancien"));
+        assert!(has(&screen(&mut app, 100, 24), "harness est trop ancien"));
+        press(&mut app, KeyCode::Esc);
         assert!(!app
             .sent
             .borrow()
@@ -4116,6 +4122,8 @@ mod tests {
 
         app.busy = true;
         command(&mut app, "/undo");
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Confirm { .. })));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.sent.borrow().last().unwrap().0, "harness_undo_turn");
         let reason = "l’agent travaille encore : attends la fin du tour pour modifier un tour";
         app.update(Msg::Reply(
@@ -4125,6 +4133,8 @@ mod tests {
         assert_eq!(app.flash_text(), Some(reason));
         assert!(app.busy);
         command(&mut app, "/retablir");
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Confirm { .. })));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.sent.borrow().last().unwrap().0, "harness_redo_turn");
         let reason = "aucun tour à rétablir";
         app.update(Msg::Reply(
@@ -4148,10 +4158,8 @@ mod tests {
             Ok(json!({ "compactionProtocol": 0 })),
         ));
         submit(&mut app, "/compacter");
-        assert!(app
-            .flash_text()
-            .unwrap()
-            .contains("harness est trop ancien"));
+        assert!(has(&screen(&mut app, 100, 24), "harness est trop ancien"));
+        press(&mut app, KeyCode::Esc);
         assert!(!app
             .sent
             .borrow()
@@ -4163,6 +4171,8 @@ mod tests {
         ));
         app.busy = true;
         submit(&mut app, "/compact");
+        assert!(has(&screen(&mut app, 100, 24), "Exécuter /compact"));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.sent.borrow().last().unwrap().0, "harness_compact");
         let reason = "la compaction exige une session inactive";
         app.update(Msg::Reply(Call::Compact(task.into()), Err(reason.into())));
@@ -4170,6 +4180,8 @@ mod tests {
         assert!(app.busy);
         app.busy = false;
         submit(&mut app, "/compacter");
+        assert!(has(&screen(&mut app, 100, 24), "Exécuter /compact"));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.sent.borrow().last().unwrap(),
             &("harness_compact", json!({ "taskId": task }))
@@ -5851,7 +5863,10 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let list = screen(&mut app, 100, 30);
         assert!(has(&list, "Densité des outils"), "{list:#?}");
-        assert!(has(&list, "❯ Groupée"), "{list:#?}");
+        assert!(has(&list, "◆ Groupée"), "{list:#?}");
+        let buffer = frame(&mut app, 100, 30);
+        let at = locate(&buffer, "◆ Groupée").unwrap();
+        assert_eq!(buffer[at].bg, theme::SELECTED_BG);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.settings.chrome.density, Some(chrome::Density::Compact));
@@ -6211,6 +6226,108 @@ mod tests {
         // Ctrl+Alt stays a chord and types nothing.
         let shown = screen(&mut app, 100, 40);
         assert_eq!(has(&shown, "/ @"), cfg!(windows), "{shown:#?}");
+    }
+
+    #[test]
+    fn slash_modals_keep_settings_and_the_filter_cursor_visible_when_resized() {
+        let mut app = App::new(None, channel().0, settings());
+        app.update(engines());
+        type_text(&mut app, "/config");
+        press(&mut app, KeyCode::Enter);
+        for height in [7, 12, 24] {
+            let rows = screen(&mut app, 48, height);
+            assert!(
+                has(&rows, "Contexte dans la saisie") && has(&rows, "Activé"),
+                "{rows:#?}"
+            );
+            assert!(has(&rows, "Entrée") && has(&rows, "Échap"), "{rows:#?}");
+        }
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "/engine");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Term(Event::Paste(format!("{}fin", "é界".repeat(90)))));
+        let mut terminal = Terminal::new(TestBackend::new(48, 7)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let (x, y) = locate(terminal.backend().buffer(), "fin").unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (x + 3, y));
+        assert!(cursor.x < 46);
+        assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn resume_cancelled_during_loading_cannot_reopen_over_the_next_dialog() {
+        let mut app = App::new(None, channel().0, settings());
+        app.update(engines());
+        type_text(&mut app, "/resume");
+        press(&mut app, KeyCode::Enter);
+        let request = app.sessions_asked.get();
+        assert!(has(&screen(&mut app, 90, 24), "Chargement des sessions"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.settings.resume.is_none() && app.dialog.is_none());
+        type_text(&mut app, "/config");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::SessionsPage(
+            request,
+            Ok(sessions::Page {
+                sessions: Vec::new(),
+                before: None,
+            }),
+        ));
+        assert!(has(&screen(&mut app, 90, 24), "Contexte dans la saisie"));
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "/reprendre");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::SessionsPage(
+            app.sessions_asked.get(),
+            Ok(sessions::Page {
+                sessions: Vec::new(),
+                before: None,
+            }),
+        ));
+        let rows = screen(&mut app, 90, 24);
+        assert!(has(&rows, "┌─ Reprendre une session") && has(&rows, "[✗]"));
+        assert!(has(&rows, "Dossier :") && has(&rows, "Tri :"));
+        click(&mut app, 0, 0);
+        assert!(app.dialog.is_none() && !app.quit);
+    }
+
+    #[test]
+    fn slash_completion_hands_the_keyboard_to_a_modal_on_enter() {
+        let commands = dialog::slash_commands();
+        for line in commands.iter().map(|(_, line, _)| line.as_str()).chain([
+            "/réglages",
+            "/lang en",
+            "/clear",
+            "/exit",
+            "/sessions",
+            "/models",
+        ]) {
+            let mut app = App::new(None, channel().0, settings());
+            app.update(engines());
+            type_text(&mut app, line);
+            assert!(app.typing(), "{line}");
+            assert!(!has(&screen(&mut app, 120, 32), "[✗]"), "{line}");
+            press(&mut app, KeyCode::Enter);
+            let modal = screen(&mut app, 120, 32);
+            assert!(!app.typing() && has(&modal, "[✗]"), "{line}: {modal:#?}");
+            assert!(!app.quit && app.editor.is_empty(), "{line}");
+            assert!(
+                !app.sent.borrow().iter().any(|(name, _)| matches!(
+                    *name,
+                    "harness_start"
+                        | "harness_send"
+                        | "harness_delete"
+                        | "harness_compact"
+                        | "harness_apply_changes"
+                )),
+                "{line}"
+            );
+            press(&mut app, KeyCode::Esc);
+            assert!(app.typing() && app.dialog.is_none() && !app.quit, "{line}");
+            type_text(&mut app, "suite");
+            assert_eq!(app.editor.text(), "suite", "{line}");
+        }
     }
 
     #[test]
@@ -6977,6 +7094,8 @@ mod tests {
             KeyModifiers::CONTROL,
         ))));
         type_text(&mut app, "/redo");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Confirm { .. })));
         press(&mut app, KeyCode::Enter);
         wait(&mut app, "redo refresh", &|app| {
             app.transcript

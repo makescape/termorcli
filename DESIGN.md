@@ -126,8 +126,8 @@ drawn by the three systems' default fonts).
 between two hints `HINT` dimmed, as Grok's. A key is written as Grok writes it, each word of a chord with a capital and a
 single character as it is (`Ctrl+c`, `Shift+Tab`, `Esc`, French `Maj+Entrée`, `Échap`), from the
 effective key map; a hint whose action has no key is left out, and the hints that do not fit go
-from the last, never cut. So do the keys of what takes the composer's place (a card, a question, a
-quick list). A modal says its own keys centred on its last row as Grok's do, `↑/↓ nav  |  Enter
+from the last, never cut. So do the keys of what takes the composer's place (a card or a
+question). A modal says its own keys centred on its last row as Grok's do, `↑/↓ nav  |  Enter
 select  |  Esc close`: the key bold `TEXT` and written as in a hint (a choice of keys key by key,
 `e/Space/→`), what it does `HINT`, the `|` `FAINT`; the footer under it stays empty. What does not
 fit is left out from the end.
@@ -173,7 +173,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   start something, one a row, the action bold `STRONG` and its key bold `TEXT` against the right
   edge (send, new line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low
   or too narrow for it, the card when there is no room for its text. A menu of the message (`/`,
-  `$`, `@`) or a quick list open against the input takes the card away, as Grok's goes once `/`
+  `$`, `@`) open against the input takes the card away, as Grok's goes once `/`
   is typed; closed, the card is back.
 - **First row**, as Grok's, in a session: the Git branch in `FAINT` (the short commit when detached, nothing
   outside a repository; read from `HEAD`, a worktree's `.git` file followed, at most every two
@@ -257,9 +257,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - a draft: `Enter:send  │  Shift+Enter:new line  │  Ctrl+g:editor  │  Ctrl+p:commands`;
   - a turn running: `Esc:interrupt`, with a draft `Enter:steer turn` (or `queue`) and
     `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
-  - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; a quick
-    list: the same without `Tab` and `Esc:back` for a list the
-    palette opened (its only place: its rules no longer say them, as Grok's); the sign-in:
+  - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; the sign-in:
     `Esc:close`; a modal that says its own keys on its last row (the palette and its lists, help,
     `/status`, the reports, confirmations…): nothing, as Grok's footer under a modal;
   - a permission card, a question or a plan to decide: the keys of what takes the composer's
@@ -284,11 +282,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
   input; with nothing left the footer says only `Ctrl+c:press again to quit` (`Ctrl+c:appuie
   encore pour quitter`), as Grok's, and a second one while it stays quits. Any other key forgets
-  the first, and the footer its hint. `ctrl+d` on an empty input and `/quit` quit
-  at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌orcli`
+  the first, and the footer its hint. `ctrl+d` on an empty input quits
+  at once. `/quit` asks for confirmation. Once closed on a session, the terminal keeps `▌orcli`
   (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue orcli -s
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
-- **Resume** (`orcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
+- **Resume** (`orcli resume`): a screen of its own at startup. `/resume` opens the same controls
+  in a modal over the current session, including while loading. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint
   bars (`Enter:resume  │  Ctrl+e:preview  │  …`, then the archive keys on a second row) and `n / N`. Each session is one row as Grok's: `❯ title  ·  how long ago` (the marker on the
   selected one, the title `TEXT`, the time `HINT`), its folder at the right edge when all are
@@ -314,7 +313,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   folder, the confirmation says that its conversation will be deleted and the folder remains.
 - **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
   a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
-  The rename box starts with the existing title, Enter saves and Esc cancels. The harness
+  The rename box starts with the supplied title or the existing title. Enter saves and Esc cancels. The harness
   stores titles and sends updates to the picker and session. With an older harness, orcli
   stores titles by task id in its own folder.
 - **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
@@ -330,18 +329,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Redo restores the conversation and files and clears an untouched restored prompt.
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
-- **Dialogs**, as Grok's. Two kinds, replacing the box in the input's place of before:
-  - *Quick lists* (engine, effort, speed, mode, language, theme, tool density), opened by their
-    command or a click on its label on the composer's border: drawn as the menus of the message are (see *Menus of the
-    message*), above the composer, which stays in view. Their first rule names the list in bold
-    `STRONG` and what is typed to filter it (`› type to filter` in `FAINT` until then), the cursor
-    after it; their last rule is a plain rule, their keys the footer's. A screen low above the
-    composer shows fewer of their rows, the selected one in view; one without even a row for them
-    (a few rows high), or without a composer (the list of sessions), opens them as modals.
-  - *Modals*: every other box (the palette, the lists it opens that are not quick lists, help,
+- **Dialogs**. Completions stay against the composer while typing. The permission mode
+  control on the toolbar keeps its quick list above the input. Enter on a slash
+  command opens its modal. A picker, report or existing confirmation opens directly.
+  Commands taking text open an editable field with any arguments already typed. An action
+  such as `/new`, `/plan` or `/quit` waits for confirmation. An unavailable command explains
+  why in a dismissible dialog. Esc cancels without running the action. Keyboard shortcuts
+  outside a slash command keep their direct actions.
+  - *Modals*: the palette, the lists it opens, settings, help,
     `/status`, diagnosis, the MCP servers, the reports of `/ps` `/rules`, the task changes, sign-in, a
     sub-agent, confirmations, rename, a denial note, full details, the reader, which says its keys
-    in the footer and has a frame of its own as Grok's does: see *Reader*). A square frame centred on the
+    in the footer and has a frame of its own as Grok's does (see *Reader*). A square frame centred on the
     screen, up to its own width (84 columns for a list, 100 for a report, 140 for the task
     changes), on the canvas: `┌─ Title ─────── [✗] ─┐`, the title bold `STRONG`, the frame and `[✗]`
     in `FAINT` as Grok's (measured `#585858`). A click on `[✗]` closes it as its cancel key does
@@ -352,7 +350,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     `Session ─────` header in bold `HINT` after a blank row: Session, Model & mode, Skills &
     agents, Tools, then Custom commands. Its keys are centred on its last row. A list shows as
     many rows as the screen leaves (at most 22) and scrolls to keep the selected one in view,
-    with its section's header when there is room.
+    with its section's header when there is room. Short windows spare the blank rows around
+    search. A long filter shows its end and the cursor. In narrow settings dialogs the
+    current value takes priority over the description of what selecting it does.
   A list opened from the palette says `esc back`: `esc`, `←`
   or Backspace on an empty filter return to the palette, on the row it was opened from, and a
   model's effort list returns there too. Opened by its own command or a click, a list closes.
@@ -822,7 +822,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   preserve the model controls on the right. Shorten to `Context 95% left`, then
   `Ctx 95% left` when needed. Omit the whole label if it still does not fit.
   Unknown or invalid measurements leave the border clear.
-- **Settings**. `/config` (`/réglages`) opens a quick list. Select `Composer context`
+- **Settings**. `/config` (`/réglages`) opens a modal. Select `Composer context`
   (`Contexte dans la saisie`) to toggle the label and save `composer_context` in the
   user settings. It starts enabled and is independent of the sidebar.
 - **Configurable status line**. A nonempty `status_line` adds items in display order.
@@ -865,14 +865,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `esc` closes and leaves the text, a space ends the name and closes, Backspace over the character
   closes. `/` opens the commands at the start of an empty message, each by its slash name in the
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
-  completes `/name `, `enter` runs the command selected and takes its text out of the composer;
-  with no command of that name, `enter` sends the line as a message. The engine command opens a quick
-  list in the same place. `/clear`, `/exit`, `/sessions` and `/models` also work as keyboard aliases.
-  The model command opens a modal (see *Dialogs*). A value after `/model`, `/effort`,
-  `/engine` or `/lang` applies that choice directly. A space after one of these names
-  opens its values in the same menu, filtered as the value is typed. Tab completes the
-  highlighted value and Enter applies it. An unknown value leaves the draft and names
-  the valid values in the footer.
+  completes `/name `, `enter` opens the selected command's modal. With no command of that
+  name, `enter` sends the line as a message. `/clear`, `/exit`, `/sessions` and `/models` are aliases.
+  A space after `/model`, `/effort`, `/engine` or `/lang` opens value completions, filtered
+  as the value is typed. Tab completes the highlighted value. Enter opens the picker with
+  the value selected or the unmatched text in its search field. Enter in the picker applies it.
 - **Vim composer**: off by default. `/vim` toggles it, or set `"vim": true` in
   the configuration. The composer labels Insert and Normal. Esc from Insert changes
   mode without stopping a turn, and Esc from Normal keeps the existing stop binding.
@@ -901,7 +898,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   The filename names the command. Its hint is the front matter's `description:` or
   the body's first line, with the origin of a project command. The project copy wins
   when both folders define a name. A built-in name, including its aliases, reserves
-  that name and the custom command's row says so. Enter expands the Markdown into
+  that name and the custom command's row says so. Enter in the arguments dialog expands the Markdown into
   a draft. `$ARGUMENTS` keeps the supplied text and `$1`, `$2` and so on take its
   words, with single or double quotes grouping words. Enter again sends the draft.
 - **MCP prompts** (`/server:prompt`, as OpenCode): with a task open, the slash menu lists
@@ -914,12 +911,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   or custom command of the same name wins and hides the prompt (a custom one only on
   Linux and macOS: a Windows file name cannot hold the `:` of every prompt command). The words after the
   command go to the prompt's arguments in their declared order, quotes grouping words;
-  an optional one left out is not sent. Enter asks the harness for the text
+  an optional one left out is not sent. Enter in the arguments dialog asks the harness for the text
   (`harness_mcp_prompt`), a long paste folded in the composer counting whole, and sends
-  it as the message, as if typed, unless the draft was edited meanwhile; a usage error or a
-  refusal shows in the footer, the command stays in the composer and nothing is sent.
-  Chosen in the menu, a prompt with a required argument is completed for its words
-  instead. A harness without these methods (before 0.2.28) shows the menu without them.
+  it as the message, as if typed, unless the draft was edited meanwhile. A usage error stays
+  in the dialog for correction. A harness without these methods (before 0.2.28) shows the menu without them.
 - **Project instructions** (`/init`): sends the engine a prompt to inspect the project
   and write or update its `AGENTS.md`, preserving existing guidance. Any draft stays
   in the composer.
@@ -1014,7 +1009,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   right of it (its last column, the column before the sidebar's edge when it shows) is a gutter in
   `SCROLL` along the conversation's rows, with a thumb in `SCROLL_THUMB` where the view is; it goes
   once the whole conversation fits.
-- **Find in session** (`F3`, `/find`, `/chercher`): replaces the composer with
+- **Find in session**. `/find` and `/chercher` open a search dialog over the composer
+  to keep the highlighted text visible. `F3` replaces the composer with
   `find in session…` (`chercher dans la session…`). As the reader types, it highlights
   case-insensitive matches in prompts and answers, with the current one drawn as the selected row and the
   others on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
@@ -1124,7 +1120,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   it or press `ctrl+o` to see the individual steps. A failed step, a web step, a shell the user
   ran, a task list and a delegation stay visible on their own and end the run.
 - **Tool density** (`/density`, `/densité`), as Grok's `/density` in three levels (Grok has
-  five): a quick list `Tool density` (`Densité des outils`), each level with what it shows, the
+  five): a modal `Tool density` (`Densité des outils`), each level with what it shows, the
   one in effect selected.
   - `Detailed` (`Détaillée`): every step on its own row, opened as `ctrl+o` or a click opens it
     (an edit's diff whole, a command's `$ command` and output): no `◈` row.
@@ -1208,7 +1204,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   to the clipboard through the same terminal channel as a mouse selection. With fenced code,
   `Copy to clipboard` offers `whole answer` first and then one choice per block, with its language
   and first line. Enter copies the chosen Markdown or bare code, and Esc closes the list.
-  Until an answer has finished, the footer says `no answer to copy` (`aucune réponse à copier`).
+  Until an answer has finished, the dialog says `no answer to copy` (`aucune réponse à copier`).
 - **Export a session** (`/export`, `/exporter`): writes the daemon's transcript as Markdown
   with user messages, answers, plans and one line per step with its title and state.
   `--json` writes the transcript data as JSON. The default name is the session ID with

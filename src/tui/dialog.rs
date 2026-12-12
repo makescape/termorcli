@@ -151,6 +151,8 @@ pub struct Picker {
     /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
     /// where that character and what follows it stay as they filter the list.
     pub inline: bool,
+    /// An explicit /model value selects only the model, without the follow-up effort.
+    pub model_argument: bool,
     pub session_tree: bool,
 }
 
@@ -170,6 +172,7 @@ impl Picker {
             frontier: Vec::new(),
             back: None,
             inline: false,
+            model_argument: false,
             session_tree: false,
         }
     }
@@ -300,8 +303,31 @@ pub struct EndpointModels {
     pub models: Vec<Value>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum ArgumentRequest {
+    Prompt(u32),
+    Export(u32),
+    Goal,
+}
+
+/// Arguments are edited here, independently of the conversation draft.
+pub struct Arguments {
+    pub command: String,
+    pub input: super::editor::Editor,
+    pub hint: String,
+    pub error: Option<String>,
+    pub waiting: Option<ArgumentRequest>,
+}
+
 pub enum Dialog {
     Picker(Picker),
+    Arguments(Arguments),
+    Notice {
+        title: &'static str,
+        message: String,
+    },
+    Find,
+    LoadingSessions,
     /// The MCP servers panel (`/mcp`, `/mcps`): its state is `App::mcps`.
     Mcp,
     SignIn(SignIn),
@@ -341,6 +367,7 @@ pub enum Dialog {
 }
 
 pub enum Confirmation {
+    Command(&'static str),
     Logout(super::logout::Target),
     RevokeRule {
         project: String,
@@ -729,6 +756,13 @@ pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
             false => (id, format!("/{id}"), label),
         })
         .collect()
+}
+
+pub fn command_title(id: &str) -> &'static str {
+    commands()
+        .into_iter()
+        .find(|(command, _, _)| *command == id)
+        .map_or(tr!("Command", "Commande"), |(_, title, _)| title)
 }
 
 /// Every name a slash line may give a command, whatever the language of the interface:

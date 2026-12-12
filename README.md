@@ -269,9 +269,15 @@ calls are a timeline of steps, one row each with their state, kind, target and d
 under their delegation. A click on a reasoning or a step opens it, `ctrl+o` opens them all. The
 model's text is revealed smoothly as it comes, and a permission card takes the place of the composer
 until it is answered. The composer shows the message's images and `$names` as chips, and a toolbar
-whose model, effort, speed and mode each open their list on a click. `ctrl+p` or `/` opens the
-commands (new session, resume, engine, model, effort, plan / build, skills and
-agents, apply changes, language), `esc` stops the running turn.
+whose model, effort, speed and mode each open their list on a click.
+
+Press `ctrl+p` to open the command palette or type `/` in an empty composer to see suggestions.
+Tab completes a name or value. Enter opens the selected command in a dialog. For example,
+`/config` opens display settings, `/effort high` highlights `high` and `/rename First draft`
+lets you edit the title. Press Enter in the dialog to apply the choice. Actions such as
+`/new` and `/quit` wait for confirmation. Esc, the close button and a click outside dismiss
+the dialog or go back one level. With the composer active, Esc stops the running turn.
+
 `shift+tab` cycles through Plan, Auto and YOLO. `/plan` switches between Plan and the last build
 mode. `$` at the start of a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
 harness) and inserts the one chosen as `$name`; `@` lists its files and folders and inserts
