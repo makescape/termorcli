@@ -68,6 +68,7 @@ pub fn via_cli(engine: &str) -> &'static str {
     match engine {
         "claude" => tr!("signed in via Claude Code", "connecté via Claude Code"),
         "codex" => tr!("signed in via the Codex CLI", "connecté via le CLI Codex"),
+        "grok" => tr!("signed in via the Grok CLI", "connecté via le CLI Grok"),
         _ => tr!("signed in via its CLI", "connecté via son CLI"),
     }
 }

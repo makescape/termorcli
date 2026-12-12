@@ -4148,6 +4148,41 @@ impl App {
             self.sign_ins += 1;
             sign_in.attempt = self.sign_ins;
             self.dialog = Some(Dialog::SignIn(sign_in));
+        } else if id == "grok" && engine["accounts"] == true {
+            let device = engine["loginMethods"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "device"));
+            if !device || engine["provider"] != "grok" || self.device_code_unknown {
+                return self.flash(tr!(
+                    "This harness does not support Grok device sign-in.",
+                    "Ce harness ne prend pas en charge la connexion Grok par code."
+                ));
+            }
+            if self.via_cli(id) {
+                let choices = vec![
+                    Choice::new(
+                        "cli",
+                        tr!("Keep using the Grok CLI", "Garder la connexion du CLI Grok"),
+                        crate::doctor::via_cli(id),
+                    ),
+                    Choice::new(
+                        "device",
+                        tr!("Another device", "Un autre appareil"),
+                        tr!(
+                            "Show a one-time code and a link",
+                            "Afficher un code à usage unique et un lien"
+                        ),
+                    ),
+                ];
+                self.dialog = Some(Dialog::Picker(Picker::new(
+                    PickerKind::GrokLogin,
+                    tr!("Sign in to Grok", "Connexion à Grok"),
+                    choices,
+                )));
+                self.flash = None;
+            } else {
+                self.start_oauth(id, &name, "grok", Some("device"));
+            }
         } else if id == "codex"
             && engine["accounts"] == true
             && engine["loginMethods"].is_array()
@@ -4383,10 +4418,21 @@ impl App {
             self.device_asked = false;
             // An older harness that does not know the method: a fact about the harness,
             // whichever box asked. The box open now shows its page instead of awaiting a code.
-            if matches!(&result, Err(error) if catalog::unknown_method(error)) {
+            if matches!(&result, Err(error) if error.contains("unknown method") || error.contains("méthode inconnue"))
+            {
                 self.device_code_unknown = true;
                 if let Some(Dialog::SignIn(open)) = &mut self.dialog {
-                    open.device_expected = false;
+                    if open.provider() == Some("grok") {
+                        open.error = Some(
+                            tr!(
+                                "This harness cannot show the Grok device code.",
+                                "Ce harness ne peut pas afficher le code de connexion Grok."
+                            )
+                            .to_owned(),
+                        );
+                    } else {
+                        open.device_expected = false;
+                    }
                 }
             }
         }
@@ -4443,7 +4489,7 @@ impl App {
                 }
             }
             // A sign-in by device code: its page and code while the harness has them, none
-            // once ChatGPT accepted it (`null` after a code). An answer for another box (one
+            // once the provider accepted it (`null` after a code). An answer for another box (one
             // closed, or reopened since) is dropped. A failed read, or an answer that is no
             // page and code (a control character anywhere included), keeps what is shown. An
             // older harness that does not know the method gives none, and is not asked
@@ -4992,27 +5038,32 @@ impl App {
             Msg::ExternalFailed(_) => {}
             Msg::Tick => {
                 self.tick += 1;
-                // The page of a sign-in in the browser, asked each second until known; for
-                // ChatGPT its device code too, each second while the sign-in lasts: it goes
-                // once ChatGPT accepts it.
+                // Ask for the browser page when the provider uses one. A device code is
+                // checked every second until the provider accepts it or sign-in ends.
                 if let Some(Dialog::SignIn(sign_in)) = &self.dialog {
                     let due = self.tick.is_multiple_of(4);
                     // Nothing more once the sign-in ended.
                     let live = due && !sign_in.ended;
-                    if let (Some(provider), None, true) = (sign_in.provider(), &sign_in.url, live) {
+                    let provider = sign_in.provider();
+                    if let (Some(provider), None, true) = (
+                        provider.filter(|provider| *provider != "grok"),
+                        &sign_in.url,
+                        live,
+                    ) {
                         let params = json!({ "provider": provider });
                         let call = Call::LoginUrl(sign_in.attempt);
                         self.call(call, "harness_login_url", params);
                     }
                     // One request at a time, whichever box asked the one still out.
-                    let ask = sign_in.provider() == Some("chatgpt")
-                        && live
-                        && !self.device_code_unknown
-                        && !self.device_asked;
-                    if ask {
+                    if let Some(provider) = provider.filter(|provider| {
+                        matches!(*provider, "chatgpt" | "grok")
+                            && live
+                            && !self.device_code_unknown
+                            && !self.device_asked
+                    }) {
                         let call = Call::LoginDeviceCode(sign_in.attempt);
                         self.device_asked = true;
-                        let params = json!({ "provider": "chatgpt" });
+                        let params = json!({ "provider": provider });
                         self.call(call, "harness_login_device_code", params);
                     }
                 }
@@ -12711,6 +12762,11 @@ impl App {
                 }
                 _ => self.flash(crate::doctor::via_cli("codex")),
             },
+            PickerKind::GrokLogin => match choice.id.as_str() {
+                "device" => self.start_oauth("grok", "Grok", "grok", Some("device")),
+                "cli" => self.flash(crate::doctor::via_cli("grok")),
+                _ => {}
+            },
             PickerKind::OpenRouterModels => self.pick_openrouter_model(choice),
             PickerKind::EndpointModels => {}
             PickerKind::Endpoints => {
@@ -15334,6 +15390,141 @@ mod tests {
             calls_of(&app, "harness_engine_sign_out"),
             [json!({
             "engine":"opencode","provider":"openai","credential":"second"})]
+        );
+    }
+
+    fn grok_login_fixture(borrowed: bool, methods: Value) -> App {
+        let mut app = app();
+        app.engines.push(json!({
+            "id": "grok", "name": "Grok", "provider": "grok",
+            "accounts": true, "loginMethods": methods,
+        }));
+        let index = app.engines.len() - 1;
+        app.pick(PickerKind::Login, Choice::new("grok", "Grok", ""));
+        account(
+            &mut app,
+            index,
+            Ok(json!({"connected":borrowed,"borrowed":borrowed})),
+        );
+        listing(&mut app, Ok(json!([])));
+        app
+    }
+
+    #[test]
+    fn grok_sign_in_uses_the_device_flow_without_requesting_a_browser_url() {
+        let mut app = grok_login_fixture(false, json!(["device"]));
+        assert_eq!(
+            calls_of(&app, "harness_login"),
+            [json!({"provider":"grok","loginMethod":"device"})]
+        );
+        assert!(sign_in(&app).device_expected);
+        tick(&mut app, 4);
+        assert!(calls_of(&app, "harness_login_url").is_empty());
+        assert_eq!(
+            calls_of(&app, "harness_login_device_code"),
+            [json!({"provider":"grok"})]
+        );
+        device_reply(
+            &mut app,
+            Ok(json!({"url":"https://device.example.test", "code":"GROK-FIXTURE"})),
+        );
+        assert_eq!(sign_in(&app).device.as_ref().unwrap().code, "GROK-FIXTURE");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_login_cancel"),
+            [json!({"provider":"grok"})]
+        );
+        assert!(app.external_login.is_none());
+    }
+
+    #[test]
+    fn grok_preserves_a_borrowed_cli_and_never_falls_back_to_browser_oauth() {
+        let mut borrowed = grok_login_fixture(true, json!(["device"]));
+        let Some(Dialog::Picker(picker)) = &borrowed.dialog else {
+            panic!("missing login options");
+        };
+        assert_eq!(picker.kind, PickerKind::GrokLogin);
+        assert_eq!(
+            picker
+                .choices
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cli", "device"]
+        );
+        press(&mut borrowed, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&borrowed, "harness_login").is_empty());
+        assert_eq!(borrowed.flash_text(), Some("connecté via le CLI Grok"));
+
+        let mut unsupported = grok_login_fixture(false, json!(["browser"]));
+        assert!(calls_of(&unsupported, "harness_login").is_empty());
+        assert!(unsupported
+            .flash_text()
+            .unwrap()
+            .contains("connexion Grok par code"));
+        unsupported = grok_login_fixture(false, json!(["device"]));
+        tick(&mut unsupported, 4);
+        device_reply(
+            &mut unsupported,
+            Err("unknown method: harness_login_device_code".into()),
+        );
+        let sign_in = sign_in(&unsupported);
+        assert!(
+            sign_in.device_expected
+                && sign_in
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("code de connexion Grok")
+        );
+        tick(&mut unsupported, 12);
+        assert_eq!(calls_of(&unsupported, "harness_login_device_code").len(), 1);
+        assert!(calls_of(&unsupported, "harness_login_url").is_empty());
+    }
+
+    #[test]
+    fn grok_sign_out_only_targets_the_confirmed_managed_account() {
+        let mut app = app();
+        app.engines
+            .push(json!({"id":"grok", "name":"Grok", "provider":"grok", "accounts":true}));
+        app.command("logout");
+        let attempt = app.sign_ins;
+        app.update(Msg::Reply(Call::LogoutInstances(attempt), Ok(json!([
+            {"id":"grok-cli", "driver":"grok", "auth":"subscription", "borrowed":true},
+            {"id":"grok-named-first", "driver":"grok", "auth":"subscription", "default":false, "borrowed":false, "legacyAccount":"first"},
+            {"id":"grok-named-second", "driver":"grok", "auth":"subscription", "default":false, "borrowed":false, "legacyAccount":"second"}
+        ]))));
+        let accounts = calls_of(&app, "harness_account");
+        assert!(accounts.contains(&json!({"provider":"grok", "account":"first"})));
+        assert!(accounts.contains(&json!({"provider":"grok", "account":"second"})));
+        for account in [
+            json!({"connected":true,"borrowed":true,"account":"cli"}),
+            json!({"connected":true,"account":"first"}),
+            json!({"connected":true,"account":"second"}),
+        ] {
+            app.update(Msg::Reply(
+                Call::LogoutAccount(attempt, "grok".into(), "grok".into()),
+                Ok(account),
+            ));
+        }
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing sign-out picker");
+        };
+        assert_eq!(
+            picker
+                .choices
+                .iter()
+                .map(|choice| choice.hint.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_logout").is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_logout"),
+            [json!({"provider":"grok","account":"second"})]
         );
     }
 

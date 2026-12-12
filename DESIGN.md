@@ -406,7 +406,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   When Codex advertises sign-in methods, show its supported choices before starting OAuth.
   Use the browser on this computer or a code on another device. If a CLI session is
   already available, keep it as the first choice. Neither flow signs out the CLI.
-  Older daemons select their platform default. An authorization link or code never enters
+  When Grok advertises device sign-in, show its link and one-time code in the same box.
+  With a borrowed Grok CLI login, the picker offers that login and a separate managed account.
+  Open Grok's link yourself on any device. Sign-out targets the selected managed account.
+  Older daemons select their platform default for Codex. An authorization link or code never enters
   the debug log. Only the matching attempt can complete a pending dialog.
 - **Sign out** (`/logout`, `/deconnexion`). While idle, list managed subscriptions,
   individual saved keys and agent connections. Show the selected target again before

@@ -242,9 +242,35 @@ while IFS= read -r line; do
             printf '%s\n' "$line" >> mutations.log
             result=null
             ;;
-        *'"method":"harness_engines"'*) result='[{"id":"first","accounts":false},{"id":"test","accounts":false}]' ;;
+        *'"method":"harness_engines"'*)
+            if [ -f grok-provider ]; then
+                result='[{"id":"grok","name":"Grok","provider":"grok","accounts":true,"loginMethods":["device"]}]'
+            else
+                result='[{"id":"first","accounts":false},{"id":"test","accounts":false}]'
+            fi
+            ;;
         *'"method":"harness_folder_kind"'*) result='{"kind":"worktree"}' ;;
-        *'"method":"harness_provider_instances"'*|*'"method":"harness_models"'*) result='[]' ;;
+        *'"method":"harness_provider_instances"'*)
+            if [ -f grok-provider ]; then
+                result='[{"id":"grok-cli","driver":"grok","auth":"subscription","borrowed":true,"availability":{"state":"ready"}}]'
+            else
+                result='[]'
+            fi
+            ;;
+        *'"method":"harness_account"'*'"provider":"grok"'*)
+            case "$line" in
+                *'"instance":"grok-cli"'*) result='{"connected":true,"borrowed":true,"account":"cli"}' ;;
+                *) if [ "$(cat grok-provider)" = managed ]; then
+                       result='{"connected":true,"borrowed":false,"account":"default"}'
+                   else
+                       result='{"connected":false}'
+                   fi ;;
+            esac
+            ;;
+        *'"method":"harness_models"'*)
+            if [ -f grok-provider ]; then printf '%s\n' "$line" >> grok-models.log; fi
+            result='[]'
+            ;;
         *'"method":"harness_journal"'*)
             result='[]'
             case "$line" in
@@ -256,6 +282,9 @@ while IFS= read -r line; do
                 *'"engine.message"'*) result="$(cat schema-journal.json)" ;;
                 *'"kind":"task.created"'*'"taskId":"previous-codex"'*|*'"beforeSeq":null'*)
                     result="[{\"seq\":1,\"taskId\":\"previous-codex\",\"kind\":\"task.created\",\"payload\":{\"repo\":\"$resume_repo\",\"engine\":\"codex\",\"account\":\"fixture-account\"}}]"
+                    ;;
+                *'"kind":"task.created"'*'"taskId":"previous-grok"'*)
+                    result='[{"seq":1,"taskId":"previous-grok","kind":"task.created","payload":{"repo":"/projects/grok","engine":"grok","account":"named","instance":"grok-named"}}]'
                     ;;
                 *'"kind":"task.engine_changed"'*'"taskId":"previous-codex"'*)
                     result='[{"kind":"task.engine_changed","taskId":"previous-codex","payload":{"to":"codex","toAccount":"current-account","toInstance":"fixture-instance"}}]'
@@ -1321,6 +1350,60 @@ fn print_handles_its_own_and_worker_requests_without_answering_a_foreign_session
         ]
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("foreign-question"));
+}
+
+#[test]
+fn grok_doctor_and_print_use_the_same_account_destination() {
+    use serde_json::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("grok-provider");
+    let read = |file: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join(file)).unwrap()).unwrap()
+    };
+    std::fs::write(&marker, "borrowed").unwrap();
+    for (language, expected) in [
+        ("en", "signed in via the Grok CLI"),
+        ("fr", "connecté via le CLI Grok"),
+    ] {
+        let doctor = cli_with_daemon(dir.path())
+            .args(["--lang", language, "doctor"])
+            .output()
+            .unwrap();
+        assert!(doctor.status.success(), "{doctor:?}");
+        let report = String::from_utf8_lossy(&doctor.stdout);
+        assert!(report.contains(expected), "{report}");
+    }
+    let models = std::fs::read_to_string(dir.path().join("grok-models.log")).unwrap();
+    for line in models.lines() {
+        let params: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(params["params"]["instance"], "grok-cli");
+    }
+    for (account, borrowed) in [("borrowed", true), ("managed", false)] {
+        std::fs::write(&marker, account).unwrap();
+        let printed = print_cli(dir.path())
+            .args(["--engine", "grok", "fixture prompt"])
+            .output()
+            .unwrap();
+        assert!(printed.status.success(), "{printed:?}");
+        let start = read("start.json");
+        assert_eq!(start["params"]["engine"], "grok");
+        if borrowed {
+            assert_eq!(start["params"]["instance"], "grok-cli");
+        } else {
+            assert!(start["params"].get("instance").is_none());
+        }
+    }
+    std::fs::write(&marker, "borrowed").unwrap();
+    let resumed = print_cli(dir.path())
+        .args(["-s", "previous-grok", "resume fixture"])
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    let resume = read("start.json");
+    assert_eq!(resume["method"], "harness_resume");
+    assert_eq!(resume["params"]["account"], "named");
+    assert_eq!(resume["params"]["instance"], "grok-named");
+    assert_eq!(resume["params"]["engine"], "grok");
 }
 
 #[test]

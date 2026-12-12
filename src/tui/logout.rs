@@ -75,7 +75,7 @@ impl Picker {
                     );
                 }
             }
-        } else if matches!(provider, "chatgpt" | "claude") {
+        } else if matches!(provider, "chatgpt" | "claude" | "grok") {
             let id = account["account"].as_str().unwrap_or("default");
             self.add_logout(
                 engine,

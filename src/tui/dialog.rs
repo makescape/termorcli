@@ -36,6 +36,7 @@ pub enum PickerKind {
     /// The provider to sign in to (`/login`).
     Login,
     CodexLogin,
+    GrokLogin,
     Logout,
     OpenRouterModels,
     Endpoints,
@@ -436,7 +437,7 @@ pub struct SignIn {
     /// A sign-in by device code: the page to open on any device and
     /// the code to type there, while the harness gives them (`harness_login_device_code`).
     pub device: Option<DeviceCode>,
-    /// A device code was shown, then went: ChatGPT accepted it, the sign-in ends.
+    /// The provider has accepted the device code and is finishing sign-in.
     pub device_done: bool,
     /// Which sign-in this box is (`App::sign_ins`): a device code asked for another one
     /// is not this one's.

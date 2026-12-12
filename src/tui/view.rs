@@ -3973,7 +3973,7 @@ fn sign_in_box(
         // A sign-in that ended: nothing to wait for, open or type any more; its error and
         // how to leave or try again.
         SignInKind::Browser { .. } | SignInKind::Mcp if sign_in.ended => None,
-        // A sign-in by device code (ChatGPT on Linux): no browser opens, the page is opened
+        // A sign-in by device code: no browser opens, the page is opened
         // by hand on any device and the code typed there, the code alone on its row.
         SignInKind::Browser { .. } if sign_in.device.is_some() => {
             if let Some(device) = &sign_in.device {
@@ -4019,7 +4019,7 @@ fn sign_in_box(
             ));
             None
         }
-        // A device code is expected (Linux) and not there yet: no browser to speak of, and
+        // A device code is expected and not there yet: no browser to speak of, and
         // no page offered to click.
         SignInKind::Browser { .. } if sign_in.device_expected || sign_in.device_done => {
             if sign_in.error.is_none() {
