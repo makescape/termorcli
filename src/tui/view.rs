@@ -2072,7 +2072,7 @@ fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
         }
         let value = match item {
             Engine => Some(app.engine_name()),
-            Model => Some(app.model_name()),
+            Model => Some(session_model_name(app)),
             Effort => app.effort_name(),
             Mode => Some(app.settings.mode.clone()),
             Context => app
@@ -2106,6 +2106,12 @@ fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
         line.spans.push(Span::styled(text, theme::fg(TEXT)));
     }
     line
+}
+
+fn session_model_name(app: &App) -> String {
+    app.running_claude_model()
+        .map(super::app::claude_model_name)
+        .unwrap_or_else(|| app.model_name())
 }
 
 fn turn_status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
@@ -2880,7 +2886,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             room,
             app.family().color(),
         ),
-        pair(tr!("Model", "Modèle"), &app.model_name(), room, BLUE),
+        pair(tr!("Model", "Modèle"), &session_model_name(app), room, BLUE),
         pair(
             "Effort",
             &app.effort_name().unwrap_or_else(|| "…".to_owned()),

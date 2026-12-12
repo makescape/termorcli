@@ -984,6 +984,175 @@ mod tests {
     }
 
     #[test]
+    fn claude_init_displays_the_running_model_before_a_response_report() {
+        use crate::i18n::{with, Lang};
+        for (lang, model_label, running_label, response_label) in [
+            (Lang::Fr, "Modèle", "Modèle en cours", "Dernière réponse"),
+            (Lang::En, "Model", "Running model", "Last response"),
+        ] {
+            with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.settings.engine = Some("claude".into());
+                app.models = vec![
+                    json!({"id":"default","description":"Opus 5.5 · Best for everyday tasks","defaultEffort":"medium"}),
+                    json!({"id":"haiku","name":"Haiku 5.5","defaultEffort":"low"}),
+                ];
+                app.task = Some("desk-model".into());
+                app.busy = true;
+                app.settings.chrome.status_line = Some(vec![super::chrome::StatusItem::Model]);
+                app.transcript.begin_turn(transcript::Head {
+                    family: app.family(),
+                    engine: app.engine_name(),
+                    model: "Opus 5.5".into(),
+                    effort: Some("medium".into()),
+                });
+                app.transcript.push(Item::Assistant {
+                    text: "Preview".into(),
+                    live: false,
+                });
+                let update = |app: &mut App, event| {
+                    app.update(Msg::Daemon(crate::daemon::Incoming::Event(event)));
+                };
+                let activity = |app: &mut App, task, seq, kind, payload| {
+                    update(
+                        app,
+                        json!({"type":"activity","taskId":task,"seq":seq,"kind":kind,"payload":payload}),
+                    );
+                };
+                let status_row = |rows: &[String], label: &str, value: &str| {
+                    rows.iter()
+                        .any(|row| row.contains(label) && row.contains(value))
+                };
+                let previous = json!({"seq":6,"turn":1,"kind":"engine.claude.model_ran",
+                    "payload":{"model":"claude-opus-4-7","requested":null,"source":"message"}});
+                activity(&mut app, "desk-model", 7, "turn.started", json!({}));
+                assert!(has(&screen(&mut app, 144, 44), "◆ Opus 5.5"));
+                activity(
+                    &mut app,
+                    "desk-model",
+                    10,
+                    "engine.claude.init",
+                    json!({"model":"claude-sonnet-5-5"}),
+                );
+                app.update(Msg::Reply(
+                    Call::Activity("desk-model".into()),
+                    Ok(json!([previous])),
+                ));
+                activity(
+                    &mut app,
+                    "desk-model",
+                    11,
+                    "engine.claude.usage",
+                    json!({
+                        "modelUsage":{"claude-haiku-5-5":{"outputTokens":9999}}
+                    }),
+                );
+                activity(
+                    &mut app,
+                    "other-task",
+                    12,
+                    "engine.claude.init",
+                    json!({"model":"claude-haiku-5-5"}),
+                );
+                let rows = screen(&mut app, 144, 44);
+                assert!(
+                    has(&rows, &format!("{model_label:<9}Sonnet 5.5")),
+                    "{rows:#?}"
+                );
+                assert!(has(&rows, "◆ Sonnet 5.5 · medium"), "{rows:#?}");
+                assert!(has(&rows, "Sonnet 5.5 (medium) · auto"), "{rows:#?}");
+                assert!(rows
+                    .iter()
+                    .any(|row| row.contains("[") && row.contains(" · Sonnet 5.5 ")));
+                assert!(!has(&rows, "Opus 4.7"));
+
+                app.editor.set("/status".into());
+                press(&mut app, KeyCode::Enter);
+                let status = screen(&mut app, 144, 52);
+                assert!(
+                    status_row(&status, running_label, "Sonnet 5.5"),
+                    "{status:#?}"
+                );
+                assert!(
+                    status_row(&status, response_label, "claude-opus-4-7"),
+                    "{status:#?}"
+                );
+                assert!(!has(&status, "claude-haiku-5-5"));
+                press(&mut app, KeyCode::Esc);
+
+                app.settings.model = Some("haiku".into());
+                activity(
+                    &mut app,
+                    "desk-model",
+                    13,
+                    "engine.claude.model_ran",
+                    json!({
+                        "model":"claude-opus-5-5","requested":null,
+                        "advertised":"claude-sonnet-5-5","source":"message"
+                    }),
+                );
+                let rows = screen(&mut app, 144, 44);
+                assert!(has(&rows, "◆ Opus 5.5 · medium"), "{rows:#?}");
+                assert!(has(&rows, "Haiku 5.5 (low) · auto"), "{rows:#?}");
+                app.editor.set("/status".into());
+                press(&mut app, KeyCode::Enter);
+                let status = screen(&mut app, 144, 52);
+                assert!(
+                    status_row(&status, running_label, "Opus 5.5"),
+                    "{status:#?}"
+                );
+                assert!(
+                    status_row(&status, response_label, "claude-opus-5-5"),
+                    "{status:#?}"
+                );
+                app.settings.engine = Some("codex".into());
+                let status = screen(&mut app, 144, 52);
+                assert!(
+                    !has(&status, running_label) && !has(&status, response_label),
+                    "{status:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn projected_cache_and_unconfirmed_follow_up_notices_each_render_once() {
+        use crate::i18n::{with, Lang};
+        for (lang, cache) in [
+            (Lang::Fr, "Cache du prompt manqué : 31 000 jetons renvoyés sans cache (début du contexte modifié)"),
+            (Lang::En, "Prompt cache missed: 31,000 tokens sent again without the cache (the start of the context changed)"),
+        ] {
+            with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.task = Some("desk-notices".into());
+                let send = |app: &mut App, event| {
+                    app.update(Msg::Daemon(crate::daemon::Incoming::Event(event)));
+                };
+                for (seq, kind, text) in [
+                    (7, "cache.miss", "Prompt cache missed: 31\u{202f}000 tokens sent again without the cache (start of the context changed)"),
+                    (8, "cache.model_change", "Changing model to Sonnet may resend about 31\u{202f}000 tokens without the cache."),
+                    (9, "turn.steer_unconfirmed", "Delivery unconfirmed for follow-up “Check the schema”. It will not be resent."),
+                ] {
+                    send(&mut app, json!({"type":"activity", "taskId":"desk-notices", "seq":seq, "kind":kind, "payload":{"preview":"Check the schema"}}));
+                    send(&mut app, json!({"type":"entries", "taskId":"desk-notices", "seq":seq, "entries":[{
+                        "role":"assistant", "content":[{"type":"notice","kind":kind,"text":text}]
+                    }]}));
+                }
+                let rows = screen(&mut app, 160, 44);
+                for text in [cache,
+                    "Changing model to Sonnet may resend about 31\u{202f}000 tokens without the cache.",
+                    "Delivery unconfirmed for follow-up “Check the schema”. It will not be resent.",
+                ] {
+                    assert_eq!(rows.iter().filter(|row| row.contains(text)).count(), 1, "{rows:#?}");
+                }
+                assert!(app.sent.borrow().iter().all(|(method, _)| *method != "harness_send"));
+            });
+        }
+    }
+
+    #[test]
     fn status_shows_reported_context_quotas_and_usage_by_period() {
         use super::status::{StatusRead, DAY_MS, SLOT_MS};
         let (tx, _) = channel();
@@ -993,7 +1162,6 @@ mod tests {
         app.task = Some("desk-status".into());
         app.activity.tokens = Some(12_000);
         app.activity.window = Some(100_000);
-        app.activity.ran = Some("claude-sonnet-5-5".into());
         app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
         app.editor.set("/etat".into());
         press(&mut app, KeyCode::Enter);
@@ -1070,11 +1238,7 @@ mod tests {
         assert!(!has(&status, "sans nombre"), "{status:#?}");
         assert!(!has(&status, "Entrée période"), "{status:#?}");
         assert!(has(&status, "Tab/←→ onglets"), "{status:#?}");
-        // The engine said another model answered than the one named: told, in its words.
-        assert!(
-            has(&status, "Dernier tour   claude-sonnet-5-5"),
-            "{status:#?}"
-        );
+        assert!(!has(&status, "Dernière réponse"), "{status:#?}");
         press(&mut app, KeyCode::Right);
         tab(
             &mut app,

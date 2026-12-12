@@ -655,16 +655,23 @@ impl StatusReport {
                 said(chosen.join(" · "), TEXT),
             ));
         }
-        if let Some(ran) = app.activity.ran.as_deref() {
-            // Said in yellow when the name shown above is not the family that answered
-            // (`Opus 5.5` shown, `claude-sonnet-5-5` ran).
-            let shown = chosen
-                .first()
-                .and_then(|name| name.split_whitespace().next());
-            let same = shown.is_some_and(|family| ran.contains(&family.to_lowercase()));
+        if let Some(model) = app.running_claude_model() {
             engine.push((
-                tr!("Last turn", "Dernier tour").to_owned(),
-                said(ran, if same { TEXT } else { YELLOW }),
+                tr!("Running model", "Modèle en cours").to_owned(),
+                said(super::app::claude_model_name(model), TEXT),
+            ));
+        }
+        if let Some(report) = app.last_claude_response() {
+            engine.push((
+                tr!("Last response", "Dernière réponse").to_owned(),
+                said(
+                    report.model.id.clone(),
+                    if report.differs_from_catalog {
+                        YELLOW
+                    } else {
+                        TEXT
+                    },
+                ),
             ));
         }
         let mode = dialog::modes(app.bash_harness)

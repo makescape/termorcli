@@ -5,11 +5,14 @@
 use serde_json::{json, Value};
 
 /// The kinds of journal events the activity is read from.
-pub const KINDS: [&str; 5] = [
+pub const KINDS: [&str; 8] = [
     "budget.usage",
     "engine.codex.usage",
     "engine.claude.usage",
+    "engine.claude.init",
     "engine.claude.model_ran",
+    "task.engine_changed",
+    "turn.started",
     "tool.requested",
 ];
 
@@ -27,9 +30,23 @@ pub struct Activity {
     pub usd: Option<f64>,
     /// Tool calls the task made (`tool.requested`).
     pub tools: Option<usize>,
-    /// The model that answered the last turn, as the engine itself reported it: the one
-    /// from `model_ran`, with the most output tokens in `modelUsage` as a fallback.
-    pub ran: Option<String>,
+    pub claude_init: Option<ClaudeModel>,
+    pub claude_response: Option<ClaudeResponse>,
+    pub turn_start_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeModel {
+    pub id: String,
+    pub seq: u64,
+    pub at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeResponse {
+    pub model: ClaudeModel,
+    pub default_requested: bool,
+    pub differs_from_catalog: bool,
 }
 
 /// The parameters of `harness_journal` for the activity of `task`.
@@ -75,27 +92,48 @@ impl Activity {
             .iter()
             .filter(|event| event["kind"] == "tool.requested")
             .count();
-        let ran = events
-            .iter()
-            .filter(|event| event["kind"] == "engine.claude.model_ran")
-            .find_map(|event| {
-                event["payload"]["model"]
-                    .as_str()
-                    .filter(|model| !model.is_empty())
+        let switched_at = last("task.engine_changed")
+            .and_then(|event| event["seq"].as_u64())
+            .unwrap_or(0);
+        let reported = |kind: &str| {
+            events.iter().find_map(|event| {
+                if event["kind"] != kind {
+                    return None;
+                }
+                let seq = event["seq"].as_u64().filter(|seq| *seq > switched_at)?;
+                let payload = &event["payload"];
+                let id = payload["model"].as_str()?.trim();
+                if id.is_empty() || id == "<synthetic>" {
+                    return None;
+                }
+                let model = ClaudeModel {
+                    id: id.to_owned(),
+                    seq,
+                    at_ms: event["tsMs"].as_u64(),
+                };
+                Some((model, payload))
             })
-            .map(str::to_owned)
-            .or_else(|| {
-                let models = claude?["modelUsage"].as_object()?;
-                let wrote = |usage: &Value| usage["outputTokens"].as_u64().unwrap_or(0);
-                let (model, _) = models.iter().max_by_key(|(_, usage)| wrote(usage))?;
-                Some(model.clone())
+        };
+        let claude_init = reported("engine.claude.init").map(|(model, _)| model);
+        let claude_response =
+            reported("engine.claude.model_ran").map(|(model, payload)| ClaudeResponse {
+                default_requested: payload["requested"].is_null()
+                    || payload["requested"] == "default",
+                differs_from_catalog: payload["advertised"]
+                    .as_str()
+                    .is_some_and(|id| id != model.id),
+                model,
             });
         Self {
             tokens,
             window,
             usd,
             tools: Some(tools),
-            ran,
+            claude_init,
+            claude_response,
+            turn_start_seq: last("turn.started")
+                .and_then(|event| event["seq"].as_u64())
+                .unwrap_or(0),
         }
     }
 
@@ -191,7 +229,7 @@ mod tests {
                 window: Some(475000),
                 usd: Some(0.0236104),
                 tools: Some(2),
-                ran: None,
+                ..Activity::default()
             }
         );
         assert_eq!(activity.percent(), Some(2));
@@ -207,8 +245,7 @@ mod tests {
             { "kind": "budget.usage", "seq": 4, "payload": { "added": { "tokens": 50000 }, "usd": 1.5 } },
         ]);
         let activity = Activity::read(&events);
-        // The model that wrote the most answered the turn; the other one helped it.
-        assert_eq!(activity.ran.as_deref(), Some("claude-x"));
+        assert!(activity.claude_response.is_none());
         assert_eq!(
             (activity.tokens, activity.window, activity.percent()),
             (Some(50000), Some(200000), Some(25))
@@ -231,7 +268,13 @@ mod tests {
             { "kind": "engine.claude.model_ran", "seq": 2, "payload": { "model": "claude-earlier" } },
             { "kind": "engine.claude.model_ran", "seq": 8, "payload": { "model": "" } }
         ]));
-        assert_eq!(reported.ran.as_deref(), Some("claude-current"));
+        assert_eq!(
+            reported
+                .claude_response
+                .as_ref()
+                .map(|report| report.model.id.as_str()),
+            Some("claude-current")
+        );
         assert!(KINDS.contains(&"engine.claude.model_ran"));
     }
 

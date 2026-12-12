@@ -258,7 +258,7 @@ pub enum Call {
     DeletePrepared,
     ReadRange(u64),
     /// The last events of the task's journal, while a turn has shown nothing yet.
-    Phase,
+    Phase(String, u64),
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
     StatusReport(u64, StatusRead),
@@ -1885,6 +1885,8 @@ impl App {
         // The input keeps its text and its images together: a draft goes to this session.
         self.activity = Activity::default();
         self.activity_events.clear();
+        self.turn_seq = 0;
+        self.turn_sent_ms = 0;
         self.reading = ReadingPosition::default();
         self.find = None;
         self.task = Some(past.id.clone());
@@ -3396,7 +3398,7 @@ impl App {
                     .to_owned(),
             )
         } else {
-            Some(self.model_name()).filter(|name| name != "…")
+            Some(self.configured_model_name()).filter(|name| name != "…")
         };
         let effort = self
             .settings
@@ -4621,7 +4623,7 @@ impl App {
         Head {
             family: self.family(),
             engine: self.engine_name(),
-            model: self.model_name(),
+            model: self.configured_model_name(),
             effort: self.effort_name(),
         }
     }
@@ -4629,10 +4631,21 @@ impl App {
     /// The live activity changed, or was read: the footer of the turn that just ended
     /// says what it cost.
     fn activity_read(&mut self) {
+        if let Some(model) = self.running_claude_model() {
+            self.transcript.update_turn_model(claude_model_name(model));
+        }
         if self.footer_open {
             let (tokens, usd) = self.turn_spent();
             self.transcript.update_footer(tokens, usd);
         }
+    }
+
+    fn latest_activity_seq(&self) -> u64 {
+        self.activity_events
+            .iter()
+            .filter_map(|event| event["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
     }
 
     /// The context of the last request, and what the turn cost so far.
@@ -4910,9 +4923,9 @@ impl App {
         if self.family() != Family::Claude || self.efforts().is_empty() {
             return None;
         }
-        let effort = match self.model_name().as_str() {
-            "Fable 5.2" | "Opus 5.5" | "Sonnet 5.5" | "Haiku 5.5" => "medium",
-            "Opus 4.7" => "xhigh",
+        let effort = match Self::catalog_model_name(entry) {
+            Some("Fable 5.2" | "Opus 5.5" | "Sonnet 5.5" | "Haiku 5.5") => "medium",
+            Some("Opus 4.7") => "xhigh",
             _ => "high",
         };
         Some(effort)
@@ -4965,36 +4978,47 @@ impl App {
         (!name.is_empty()).then_some(name)
     }
 
-    /// The name of the model the next turn runs with; without one chosen, the engine's
-    /// default by its own name. Claude Code lists it as `default`, its model named first in
-    /// its description (`Opus 5.5 · Best for…`). While the list is read, the name kept from
-    /// the session before, else `…`.
-    /// Once a turn ran on the default, the model that answered it (`claude-sonnet-5-5` as
-    /// `Sonnet 5.5`): the list's description says what Claude Code would pick with its own
-    /// settings, and the harness's Claude Code may pick another.
-    pub fn model_name(&self) -> String {
-        // `ran` is Claude Code's own report: kept across an engine switch, it says nothing
-        // of another engine.
-        let default = matches!(self.settings.model.as_deref(), None | Some("default"))
-            && self.family() == Family::Claude;
-        if let Some(ran) = self.activity.ran.as_deref().filter(|_| default) {
-            return match ran
-                .strip_prefix("claude-")
-                .and_then(|rest| rest.split_once('-'))
-            {
-                Some((family, version)) => {
-                    let mut family = family.chars();
-                    let first = family.next().map(|c| c.to_uppercase().collect::<String>());
-                    format!(
-                        "{}{} {}",
-                        first.unwrap_or_default(),
-                        family.as_str(),
-                        version.replace('-', ".")
-                    )
-                }
-                None => ran.to_owned(),
-            };
+    pub(super) fn last_claude_response(&self) -> Option<&activity::ClaudeResponse> {
+        if self.settings.engine.as_deref() != Some("claude") {
+            return None;
         }
+        self.activity.claude_response.as_ref()
+    }
+
+    pub(super) fn running_claude_model(&self) -> Option<&str> {
+        if !self.busy || self.settings.engine.as_deref() != Some("claude") {
+            return None;
+        }
+        let fresh = |model: &&activity::ClaudeModel| {
+            model.seq > self.turn_seq.max(self.activity.turn_start_seq)
+                && model.at_ms.is_none_or(|at| at >= self.turn_sent_ms)
+        };
+        self.last_claude_response()
+            .map(|report| &report.model)
+            .filter(fresh)
+            .or_else(|| self.activity.claude_init.as_ref().filter(fresh))
+            .map(|model| model.id.as_str())
+    }
+
+    /// An explicit next choice stays visible. On Claude's default choice the running
+    /// model is shown during a turn, and the most recent response to a default request
+    /// is shown at idle.
+    pub fn model_name(&self) -> String {
+        let default = matches!(self.settings.model.as_deref(), None | Some("default"));
+        let reported = if self.busy {
+            self.running_claude_model()
+        } else {
+            self.last_claude_response()
+                .filter(|report| report.default_requested)
+                .map(|report| report.model.id.as_str())
+        };
+        if let Some(model) = reported.filter(|_| default) {
+            return claude_model_name(model);
+        }
+        self.configured_model_name()
+    }
+
+    fn configured_model_name(&self) -> String {
         let Some(entry) = self.model_entry() else {
             return self
                 .model_kept
@@ -5570,7 +5594,11 @@ impl App {
         if let Some(task) = &self.task {
             self.phase_asked = None;
             let params = json!({ "taskId": task, "limit": 12 });
-            self.call(Call::Phase, "harness_journal", params);
+            self.call(
+                Call::Phase(task.clone(), self.turn_sent_ms),
+                "harness_journal",
+                params,
+            );
         }
     }
 
@@ -5743,7 +5771,7 @@ impl App {
             "model": self.settings.model,
             "effort": self.settings.effort,
             "speedFast": self.speed_fast,
-            "name": Some(self.model_name()).filter(|name| name != "…"),
+            "name": Some(self.configured_model_name()).filter(|name| name != "…"),
             "effortName": self.effort_name(),
         });
         self.keep(|kept| {
@@ -6119,6 +6147,8 @@ impl App {
                 {
                     self.clear_plan_proposal();
                     self.plan_waiting_turn = false;
+                    self.turn_seq = self.latest_activity_seq();
+                    self.turn_sent_ms = 0;
                     self.transcript.begin_turn(self.head());
                     self.busy = true;
                     self.stop_asked = false;
@@ -6822,10 +6852,31 @@ impl App {
                 login.cli.insert(id, (asked, Some(read)));
                 self.login_checked();
             }
-            (Call::Phase, result) => {
+            (Call::Phase(task, at), result)
+                if self.task.as_ref() == Some(&task) && self.turn_sent_ms == at =>
+            {
                 self.phase_asked = Some(self.tick);
                 if let (Ok(events), true) = (result, self.busy && self.waiting) {
                     self.phase = Some(phase_of(&events, self.turn_sent_ms));
+                    if self.settings.engine.as_deref() == Some("claude") {
+                        for event in events.as_array().into_iter().flatten().filter(|event| {
+                            matches!(
+                                event["kind"].as_str(),
+                                Some("engine.claude.init" | "turn.started")
+                            ) && event["tsMs"].as_u64().is_some_and(|ts| ts >= at)
+                        }) {
+                            let seq = event["seq"].as_u64();
+                            if !self
+                                .activity_events
+                                .iter()
+                                .any(|known| known["seq"].as_u64() == seq)
+                            {
+                                self.activity_events.push(event.clone());
+                            }
+                        }
+                        self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
+                        self.activity_read();
+                    }
                 }
             }
             // Closed meanwhile: the answers are for nobody.
@@ -7254,8 +7305,19 @@ impl App {
                 }
             }
             (Call::Activity(_), Ok(events)) => {
-                self.activity_events = events.as_array().cloned().unwrap_or_default();
-                self.activity = Activity::read(&events);
+                let mut journal = events.as_array().cloned().unwrap_or_default();
+                let last = journal
+                    .iter()
+                    .filter_map(|event| event["seq"].as_u64())
+                    .max()
+                    .unwrap_or(0);
+                journal.extend(
+                    self.activity_events
+                        .drain(..)
+                        .filter(|live| live["seq"].as_u64().is_some_and(|seq| seq > last)),
+                );
+                self.activity_events = journal;
+                self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
                 self.activity_read();
             }
             // The answer to an older request: the latest one stands.
@@ -10140,12 +10202,7 @@ impl App {
         (self.waiting, self.phase, self.phase_asked) = (true, None, Some(self.tick));
         // A new task has spent nothing yet; a past one, what its journal says once read.
         self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
-        self.turn_seq = self
-            .activity_events
-            .iter()
-            .filter_map(|event| event["seq"].as_u64())
-            .max()
-            .unwrap_or(0);
+        self.turn_seq = self.latest_activity_seq();
         self.footer_open = false;
         match &self.task {
             Some(_) => self.send_turn(params),
@@ -12469,6 +12526,8 @@ impl App {
         self.title = None;
         self.activity = Activity::default();
         self.activity_events.clear();
+        self.turn_seq = 0;
+        self.turn_sent_ms = 0;
         self.reset_turn_edits();
         self.cards.clear();
         self.forget_asked();
@@ -13626,6 +13685,21 @@ impl App {
     }
 }
 
+pub(super) fn claude_model_name(id: &str) -> String {
+    let Some((family, version)) = id.strip_prefix("claude-").and_then(|id| id.split_once('-'))
+    else {
+        return id.to_owned();
+    };
+    let mut family = family.chars();
+    let first = family.next().map(|c| c.to_uppercase().collect::<String>());
+    format!(
+        "{}{} {}",
+        first.unwrap_or_default(),
+        family.as_str(),
+        version.replace('-', ".")
+    )
+}
+
 fn edit_line(
     input: &mut Editor,
     error: &mut Option<String>,
@@ -13828,10 +13902,13 @@ mod tests {
         let task = app.task.clone().unwrap();
         let now = app.turn_sent_ms;
         let started = json!([{ "seq": 2, "tsMs": now + 5, "kind": "turn.started" }]);
-        app.update(Msg::Reply(Call::Phase, Ok(started)));
+        app.update(Msg::Reply(Call::Phase(task.clone(), now), Ok(started)));
         assert_eq!(app.phase, Some(Phase::Starting));
         // A reading that fails keeps what was known.
-        app.update(Msg::Reply(Call::Phase, Err("occupé".into())));
+        app.update(Msg::Reply(
+            Call::Phase(task.clone(), now),
+            Err("occupé".into()),
+        ));
         assert_eq!(app.phase, Some(Phase::Starting));
         // The first text of the turn ends the wait; a late reading changes nothing.
         pushed(
@@ -13839,8 +13916,35 @@ mod tests {
             json!({ "type": "delta", "taskId": task, "kind": "text", "text": "salut" }),
         );
         assert_eq!(app.phase, None);
-        app.update(Msg::Reply(Call::Phase, Ok(json!([]))));
+        app.update(Msg::Reply(Call::Phase(task, now), Ok(json!([]))));
         assert_eq!(app.phase, None);
+    }
+
+    #[test]
+    fn a_waiting_claude_turn_reads_the_init_from_its_own_journal() {
+        let mut app = claude_app();
+        let task = "desk-model";
+        app.task = Some(task.into());
+        app.busy = true;
+        app.waiting = true;
+        app.turn_sent_ms = 100;
+        let events = json!([
+            {"seq":11,"tsMs":108,"turn":2,"kind":"engine.claude.init",
+                "payload":{"model":"claude-sonnet-5-5"}},
+            {"seq":10,"tsMs":105,"turn":2,"kind":"turn.started"},
+            {"seq":8,"tsMs":95,"turn":1,"kind":"engine.claude.init",
+                "payload":{"model":"claude-opus-5-5"}}
+        ]);
+        for reply in [
+            Call::Phase("other-task".into(), 100),
+            Call::Phase(task.into(), 99),
+        ] {
+            app.update(Msg::Reply(reply, Ok(events.clone())));
+            assert!(app.running_claude_model().is_none());
+        }
+        app.update(Msg::Reply(Call::Phase(task.into(), 100), Ok(events)));
+        assert_eq!(app.running_claude_model(), Some("claude-sonnet-5-5"));
+        assert!(app.last_claude_response().is_none());
     }
 
     #[test]
@@ -17996,15 +18100,19 @@ mod tests {
         // 09/12/2026: shown "Opus 5.5" while every turn ran on Sonnet. Once a turn ran on
         // the default, the model Claude Code reported is shown; a model chosen still wins.
         app.settings.engine = Some("claude".into());
-        app.activity.ran = Some("claude-sonnet-5-5".into());
+        app.activity = Activity::read(&json!([
+            {"kind":"engine.claude.model_ran","seq":5,"payload":{"model":"claude-sonnet-5-5"}}
+        ]));
         assert_eq!(app.model_name(), "Sonnet 5.5");
         app.settings.model = None;
         assert_eq!(app.model_name(), "Sonnet 5.5");
         app.settings.model = Some("default".into());
         assert_eq!(app.model_name(), "Sonnet 5.5");
-        app.activity.ran = Some("claude-opus-4-7".into());
+        app.activity = Activity::read(&json!([
+            {"kind":"engine.claude.model_ran","seq":6,"payload":{"model":"claude-opus-4-7"}}
+        ]));
         assert_eq!(app.model_name(), "Opus 4.7");
-        app.activity.ran = None;
+        app.activity = Activity::default();
         // An engine whose first model is a real one (Codex) shows its name.
         app.settings.model = None;
         app.models = vec![json!({ "id": "gpt-sol", "name": "GPT-Sol", "description": "a · b" })];

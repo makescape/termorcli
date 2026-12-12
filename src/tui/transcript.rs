@@ -1166,6 +1166,21 @@ impl Transcript {
         self.live_user_turn = None;
     }
 
+    pub fn update_turn_model(&mut self, model: String) {
+        if let Some(head) = &mut self.head {
+            head.model = model;
+        } else if let Some((at, Item::Head(head))) = self
+            .items
+            .iter_mut()
+            .enumerate()
+            .skip(self.turn_from)
+            .find(|(_, item)| matches!(item, Item::Head(head) if head.model != model))
+        {
+            head.model = model;
+            self.changed(at);
+        }
+    }
+
     /// The current turn already shows `item` (its failure, said by the journal).
     pub fn turn_shows(&self, item: &Item) -> bool {
         self.items[self.turn_from.min(self.items.len())..].contains(item)

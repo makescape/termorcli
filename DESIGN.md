@@ -211,9 +211,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   is said in orcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
   on screen; with `--debug` it also says why the kernel restarted (`mode yolo : le noyau Python a
   redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
-  cache (`cache.miss`, which it writes in French) is said in the language of the interface:
+  cache (`cache.miss`) is said in the language of the interface:
   `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`. Three more are information rows in `MUTED`, in orcli's words, the raw text kept
+  changed)`. The cache warning when changing model (`cache.model_change`) and the notice of an
+  unconfirmed follow-up (`turn.steer_unconfirmed`) appear once each in the conversation with the
+  harness's words. Three more are information rows in `MUTED`, in orcli's words, the raw text kept
   when it does not parse: a change of engine (`task.engine_changed`, `claude:cli>codex:default`)
   is `engine changed: Claude → ChatGPT`, by the engines' provider names; a reopened task
   (`task.reopened`) is `session resumed: new Python kernel, the engine starts from a summary of
@@ -476,9 +478,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     own folder, and its placement says `no project, a folder of its own`, `sans projet, un dossier
     à part`, then `Why` (`Pourquoi`) gives the harness's refusal of the folder in `MUTED`, wrapped
     under itself in its column when the box is too narrow); then the engine, the model with its
-    effort and speed, the model that answered the last turn as the engine reported it (`Last
-    turn`, in `YELLOW` when it is not the family named above: Claude Code's `default` may run
-    Sonnet while its list describes Opus), the mode with what it asks for, and the context as a gauge of twenty cells
+    effort and speed, the model reported for the running Claude turn (`Running model`,
+    `Modèle en cours`), and the last confirmed response model (`Last response`,
+    `Dernière réponse`), if reported. The response is in `YELLOW` when the harness proves a
+    difference from its advertised model. The mode says what it asks for, and the context is a gauge of twenty cells
     with the share used and the tokens over the capacity; then the account with its plan, the
     organization and the latest rate-limit notice in words in `YELLOW`. Then, under `What fills the
     context`, the engine's own breakdown of its context when its journal has one
@@ -676,8 +679,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   placeholder `Ask anything…` in `FAINT`. What the next turn runs with is on the bottom border at
   the right: `─ GPT-6.2-Sol (high, Fast) · plan ─╯`, the
   model, effort and speed in `MUTED` (with no model chosen, the engine's default by its own name,
-  `Opus 5.5`, never "default model"; `…` while the list is read), `·` in `FAINT`, then the mode's
-  word in its colour (*Colours*): `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`;
+  `Opus 5.5`, never "default model"; `…` while the list is read). For Claude's default choice,
+  an init model for the running turn (for example
+  `Sonnet 5.5`) updates the composer, sidebar and configurable model status segment. The
+  confirmed response model supersedes it for the same turn. An explicit next choice still
+  appears in the composer, and catalog effort, speed and quota stay sourced independently.
+  After `·` in `FAINT`, the mode is drawn in its colour (*Colours*):
+  `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`.
   Plan and yolo tint the whole border (`PLAN_BORDER`,
   `BYPASS_BORDER`); auto keeps `BORDER`, as Grok's auto-review. A border too short gives up the
   speed, then the effort, then cuts the model; the mode's word stays. A click on
@@ -1011,7 +1019,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the block's edge and its rows follow two columns after it, under the same column.
 - **Turn header**: before what the model does first in a turn, `◆ GPT-6.2-Sol · high`: `◆` and the
   model bold in the engine's colour, the effort in `MUTED`. The answer, reasoning and steps
-  follow with no blank row. A turn with an unknown model names the engine (`◆ ChatGPT`).
+  follow with no blank row. A turn with an unknown model names the engine (`◆ ChatGPT`). A
+  Claude init or response report updates the running turn's header, even after its first row
+  was drawn.
 - **Reasoning**, as Grok shows it: while the model reasons, a live block behind a `┃` in `FAINT`:
   the thinking orb then `◆ Thinking… 4s` (`◆` and the seconds `HINT`, the word bold `HINT`), then
   its last three lines in `MUTED`, after a `…` in `HINT` when earlier ones are left out. The orb
