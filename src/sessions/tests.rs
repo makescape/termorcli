@@ -13,9 +13,9 @@ fn fixture(dir: &Path, kind: HarnessKind) -> Daemon {
     let running = json!({"taskId": "desk-alpha", "repo": alpha, "state": "running"});
     let tasks = if kind == HarnessKind::Kernel {
         let listing = json!([
-            {"taskId": "desk-beta", "repo": beta, "title": "Beta"},
-            {"taskId": "desk-alpha", "repo": alpha, "title": "Alpha"},
-            {"taskId": "desk-empty", "repo": beta, "title": null}
+            {"taskId": "desk-beta", "repo": beta, "title": "Beta", "updatedAtMs": 1500, "archived": true},
+            {"taskId": "desk-alpha", "repo": alpha, "title": "Alpha", "updatedAtMs": 1000, "archived": false},
+            {"taskId": "desk-empty", "repo": beta, "title": null, "updatedAtMs": 900, "archived": false}
         ]);
         fs::write(dir.join("sessions.json"), listing.to_string()).unwrap();
         json!([running])
@@ -65,11 +65,11 @@ fn current_and_all_folders_share_the_same_ids_and_report_live_and_closed_states(
     let daemon = fixture(dir.path(), kind);
     let alpha = dir.path().join("alpha");
     let beta = dir.path().join("beta");
-    let list = |scope| serde_json::to_value(read_sessions(&daemon, kind, scope).unwrap()).unwrap();
-    let running =
-        json!({"id": "desk-alpha", "folder": alpha, "status": "running", "title": "Alpha"});
-    let closed = json!({"id": "desk-beta", "folder": beta, "status": "closed", "title": "Beta"});
-    let empty = json!({"id": "desk-empty", "folder": beta, "status": "closed", "title": null});
+    let list =
+        |scope| serde_json::to_value(read_sessions(&daemon, kind, scope, true).unwrap()).unwrap();
+    let running = json!({"id": "desk-alpha", "folder": alpha, "status": "running", "title": "Alpha", "updatedAtMs": 1000, "archived": false});
+    let closed = json!({"id": "desk-beta", "folder": beta, "status": "closed", "title": "Beta", "updatedAtMs": 1500, "archived": true});
+    let empty = json!({"id": "desk-empty", "folder": beta, "status": "closed", "title": null, "updatedAtMs": 900, "archived": false});
     assert_eq!(list(Some(&alpha)), json!([running]));
     assert_eq!(list(Some(&beta)), json!([closed, empty]));
     assert_eq!(list(None), json!([closed, running, empty]));
@@ -80,12 +80,12 @@ fn bash_history_and_state_come_from_the_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let kind = HarnessKind::Bash;
     let daemon = fixture(dir.path(), kind);
-    let list = serde_json::to_value(read_sessions(&daemon, kind, None).unwrap()).unwrap();
+    let list = serde_json::to_value(read_sessions(&daemon, kind, None, false).unwrap()).unwrap();
     assert_eq!(
         list,
         json!([
-            {"id": "desk-alpha", "folder": dir.path().join("alpha"), "status": "running", "title": null},
-            {"id": "desk-beta", "folder": dir.path().join("beta"), "status": "closed", "title": null}
+            {"id": "desk-alpha", "folder": dir.path().join("alpha"), "status": "running", "title": null, "updatedAtMs": null, "archived": false},
+            {"id": "desk-beta", "folder": dir.path().join("beta"), "status": "closed", "title": null, "updatedAtMs": null, "archived": false}
         ])
     );
 }

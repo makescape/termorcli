@@ -80,6 +80,30 @@ pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Upgraded, String> {
     )
 }
 
+/// Check releases without touching the installation or starting its daemon.
+pub fn check(home: &Path) -> Result<String, String> {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let own = own()?;
+    let version = own.version;
+    let installed = std::fs::read_to_string(home.join("harness/current")).unwrap_or_default();
+    let installed = match installed.trim() {
+        "" => tr!("not installed", "non installé"),
+        build => build,
+    };
+    let current = trf!(
+        "Installed: orcli {version}, harness {installed}",
+        "Installation actuelle : orcli {version}, harness {installed}"
+    );
+    let available = match check_from(home, &Sources::from_env(), update::target()?, &own)? {
+        Some(available) => trf!(
+            "Update available: {available}",
+            "Mise à jour disponible : {available}"
+        ),
+        None => tr!("Already up to date.", "Déjà à jour.").to_owned(),
+    };
+    Ok(format!("{current}\n{available}"))
+}
+
 /// When orcli looks for updates: OpenCode's `update` setting, `notify` by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
@@ -113,17 +137,14 @@ pub(crate) fn check_from(
     own: &Own,
 ) -> Result<Option<String>, String> {
     let mut newer = Vec::new();
-    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
-    let work = Staging(home.join(format!(".check.{}", std::process::id())));
-    let path = work.0.join("latest.json");
-    std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
+    let work = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = work.path().join("latest.json");
     update::fetch(&sources.latest, &path)?;
     let text = std::fs::read(&path).map_err(|e| e.to_string())?;
     let latest: Latest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     let version = latest.tag_name.trim_start_matches('v');
     match own.release_build {
-        // A release is replaced by any other latest release, as OpenCode does.
-        true if version != own.version => newer.push(format!("orcli {version}")),
+        true if later(version, own.version) => newer.push(format!("orcli {version}")),
         // A source build is never replaced, but hears of a newer release (one built from a
         // `main` ahead of the latest release hears nothing), and how to get it.
         false if later(version, own.version) => {
@@ -131,7 +152,7 @@ pub(crate) fn check_from(
         }
         _ => {}
     }
-    if let Some(build) = update::newer(home, &sources.harness, target)? {
+    if let Some(build) = update::newer(home, &sources.harness, target, work.path())? {
         newer.push(format!("harness {build}"));
     }
     Ok((!newer.is_empty()).then(|| newer.join(" · ")))
@@ -299,7 +320,7 @@ fn steps(
         }
     };
     let current = own.version;
-    if version == current {
+    if version == current || (wanted.is_none() && !later(&version, current)) {
         let harness = update::update_from(home, &sources.harness, target)?;
         return Ok((
             vec![

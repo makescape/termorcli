@@ -23,5 +23,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `harness update` checks a downloaded package against its SHA256SUMS (owner decision of 10/12/2026).
 sha2 = "0.11"
 
-[dev-dependencies]
+# Update checks stage downloaded metadata outside the installation.
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+# Observe the protocol probe's exit without releasing the process group ID.
+libc = "0.2"

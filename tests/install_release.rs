@@ -70,6 +70,54 @@ fn run_install(dir: &Path, home: &Path) -> Output {
     install(dir).arg("--home").arg(home).output().unwrap()
 }
 
+#[test]
+fn update_check_uses_release_metadata_without_creating_or_modifying_the_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("not-installed");
+    harness_release(dir.path(), orcharness_rpc::PROTOCOL_VERSION);
+    let latest = dir.path().join("latest.json");
+    std::fs::write(&latest, r#"{"tag_name":"v9.0.0"}"#).unwrap();
+    let check = |command: &str, lang: &str| {
+        Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .args([command, "--check"])
+            .env("ORCLI_LANG", lang)
+            .env("ORCLI_HOME", &home)
+            .env_remove("ORCLI_PROFILE")
+            .env(
+                "ORCLI_RELEASES_LATEST",
+                format!("file://{}", latest.display()),
+            )
+            .env(
+                "ORCLI_HARNESS_RELEASES",
+                format!("file://{}", dir.path().join("releases.json").display()),
+            )
+            .output()
+            .unwrap()
+    };
+    let output = check("update", "en");
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("harness not installed"), "{shown}");
+    assert!(shown.contains("Update available: orcli 9.0.0"), "{shown}");
+    assert!(shown.contains("harness 1.0.0+0000001"), "{shown}");
+    assert!(!home.exists());
+
+    std::fs::create_dir_all(home.join("harness")).unwrap();
+    std::fs::write(home.join("harness/current"), "2.0.0+0000002\n").unwrap();
+    std::fs::write(&latest, r#"{"tag_name":"v0.0.0"}"#).unwrap();
+    let output = check("upgrade", "fr");
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("harness 2.0.0+0000002"), "{shown}");
+    assert!(shown.contains("Déjà à jour."), "{shown}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("harness/current")).unwrap(),
+        "2.0.0+0000002\n"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(home.join("harness")).unwrap().count(), 1);
+}
+
 fn harness_release(dir: &Path, protocol: u32) {
     let build = "1.0.0+0000001";
     let package = dir.join("package");

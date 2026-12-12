@@ -33,6 +33,7 @@ fn usage() -> String {
     let help = tr!(
         "\
 orcli [options]            Open an interactive session in the current folder
+orcli [options] <prompt>   Open with a draft. Use -- if the prompt starts with a command name
 orcli resume               Pick a past session
 orcli -p <prompt>          One turn without the interface, its answer on standard output
 orcli <command> [options]
@@ -40,10 +41,13 @@ orcli <command> [options]
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
   review                 Review a Git scope in read-only Plan mode without the interface
-                         Choose exactly one of --base <ref>, --commit <ref>, or --uncommitted
+                         Choose --base <ref>, --commit <ref>, --uncommitted, or review instructions
   login <engine>         Sign in to a Bash engine (add device to use a code)
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
   sessions list          List the current folder's sessions (every folder with --all)
+                         Add --archived to include archived sessions
+  sessions delete <id>   Delete a session and its worktree after confirmation (skip with --yes)
+  sessions archive <id>  Hide a session from the regular list (restore with sessions unarchive <id>)
   sessions export <id>   Write a transcript as Markdown or JSON. Choose [path] or --output
                          Use --force to overwrite an existing file
   sessions wait <id>     Observe an existing session (alias: task wait)
@@ -62,6 +66,7 @@ orcli <command> [options]
   check-package <path>   Check the installed harness package or Bash binary (installers)
   harness update         Install the newest published harness of this orcli's RPC protocol
   upgrade [<version>]    Update orcli and its harness from their releases (alias: update)
+                         Add --check to check for updates without installing them
   help, --help, -h       This help
 
 Session
@@ -72,29 +77,38 @@ Session
   --yolo                 Alias for full mode. The Kernel harness runs its kernel outside the sandbox
   -c, --continue         Continue the latest session in this folder
   -s, --session <id>     Continue the session with this ID
+  --fork                 Continue from a new copy of the session's latest checkpoint (Kernel)
   --all                  Show every folder's sessions in resume or sessions list
   --placement <place>    worktree or folder (default: folder, in place)
   --workers              Enable writing workers in a Kernel worktree session
+  --add-dir <folder>     Request access to an extra folder for a new Kernel session (repeatable)
 
 Options
   --harness <bash|path>  Bash or an RPC executable to run instead of the installed package (also ORCLI_HARNESS)
                          Bash is included in the Linux package and needs Bubblewrap. Override its path
                          with ORCLI_BASH_HARNESS. Bash supports Plan, Auto and YOLO in Bubblewrap
   --data <folder>        Data folder (defaults under the orcli folder: data for Kernel, bash-data for Bash)
+  --cd <folder>          Run from this working folder
   --ssh <host>           Resume sessions on an OpenSSH host with orcharness-kernel-server on its PATH
   --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
+  --timeout <seconds>    Maximum duration of a -p turn (default: 3600) or of sessions wait
+  --max-cost <dollars>  Stop a -p turn at the specified cost (Kernel)
+  --max-steps <count>   Stop a -p turn at the specified step count (Kernel)
   --ephemeral            With -p, run a fresh session without keeping it for resume
+  --archived             With -p, archive the session when the turn ends (Kernel)
+  -i, --image <file>     Attach an image to a -p turn (repeatable, Kernel)
   --json                 status: raw harness_status; doctor: every raw answer; -p or review: one JSON object
                          A JSON array for sessions list. A JSON file for sessions export
   --json-stream          -p: live JSON events, one object per line, then the result
   --output-schema <file> -p: validate the final JSON reply against a schema (Kernel Codex)
-  -o, --output <file>    Destination file for sessions export or the last answer of -p
+  -o, --output <file>    Destination file for sessions export, -p, or review
   --debug                Keep every RPC line in <orcli folder>/debug.log (also ORCLI_DEBUG=1)
   --version              Version of orcli",
         "\
 orcli [options]            Ouvre une session interactive dans le dossier courant
+orcli [options] <consigne> Ouvre avec un brouillon. Utilise -- si le texte commence par un nom de commande
 orcli resume               Choisit une session passée
 orcli -p <consigne>        Un tour sans l’interface, sa réponse sur la sortie standard
 orcli <commande> [options]
@@ -102,10 +116,13 @@ orcli <commande> [options]
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
   review                 Relit un périmètre Git en mode Plan, en lecture seule et sans interface
-                         Choisis une seule option parmi --base <réf>, --commit <réf> et --uncommitted
+                         Choisis --base <réf>, --commit <réf>, --uncommitted ou des consignes de revue
   login <moteur>         Connecte un moteur Bash (ajoute device pour utiliser un code)
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
   sessions list          Liste les sessions du dossier courant (tous les dossiers avec --all)
+                         Ajoute --archived pour inclure les sessions archivées
+  sessions delete <id>   Supprime la session et son worktree après confirmation (passe-la avec --yes)
+  sessions archive <id>  Masque la session dans la liste (rétablis-la avec sessions unarchive <id>)
   sessions export <id>   Écrit une transcription en Markdown ou JSON. Indique [chemin] ou --output
                          Utilise --force pour remplacer un fichier existant
   sessions wait <id>     Observe une session existante (alias : task wait)
@@ -124,6 +141,7 @@ orcli <commande> [options]
   check-package <chemin> Vérifie le paquet du harness ou le binaire Bash (installeurs)
   harness update         Installe le dernier harness publié du protocole RPC de ce orcli
   upgrade [<version>]    Met à jour orcli et son harness depuis leurs releases (alias : update)
+                         Ajoute --check pour vérifier les mises à jour sans les installer
   help, --help, -h       Cette aide
 
 Session
@@ -134,25 +152,33 @@ Session
   --yolo                 Alias du mode full. Le harness Kernel exécute son noyau hors sandbox
   -c, --continue         Reprendre la dernière session de ce dossier
   -s, --session <id>     Reprendre la session avec cet identifiant
+  --fork                 Reprend une nouvelle copie du dernier checkpoint de la session (Kernel)
   --all                  Affiche les sessions de tous les dossiers avec resume ou sessions list
   --placement <lieu>     worktree ou folder (défaut : folder, sur place)
   --workers              Active les travailleurs sur un worktree Kernel
+  --add-dir <dossier>    Demande l’accès à un dossier supplémentaire pour une nouvelle session Kernel (répétable)
 
 Options
   --harness <bash|prog>  Bash ou un exécutable RPC à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
                          Bash est inclus dans le paquet Linux et nécessite Bubblewrap. Change son chemin
                          avec ORCLI_BASH_HARNESS. Bash propose Plan, Auto et YOLO dans Bubblewrap
   --data <dossier>       Données (par défaut dans le dossier de orcli : data pour Kernel, bash-data pour Bash)
+  --cd <dossier>         Lance la commande depuis ce dossier de travail
   --ssh <hôte>           Reprend les sessions sur un hôte OpenSSH avec orcharness-kernel-server dans son PATH
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
+  --timeout <secondes>   Durée maximale d’un tour -p (3600 par défaut) ou de sessions wait
+  --max-cost <dollars>  Arrête un tour -p au coût indiqué (Kernel)
+  --max-steps <nombre>  Arrête un tour -p au nombre d’étapes indiqué (Kernel)
   --ephemeral            Avec -p, lance une nouvelle session sans la conserver pour la reprise
+  --archived             Avec -p, archive la session à la fin du tour (Kernel)
+  -i, --image <fichier>  Joint une image à un tour -p (répétable, Kernel)
   --json                 status : réponse brute de harness_status ; doctor : réponses brutes ; -p ou review : un objet JSON
                          Un tableau JSON pour sessions list. Un fichier JSON pour sessions export
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
   --output-schema <JSON> -p : valide la réponse finale selon le schéma du fichier (Kernel Codex)
-  -o, --output <fichier> Destination de sessions export ou de la dernière réponse de -p
+  -o, --output <fichier> Destination de sessions export, -p ou review
   --debug                Garde chaque ligne RPC dans <dossier de orcli>/debug.log (aussi ORCLI_DEBUG=1)
   --version              Version de orcli"
     );
@@ -180,6 +206,8 @@ const DEFAULT_MODE: &str = "auto";
 struct Options {
     harness: Option<PathBuf>,
     data: Option<PathBuf>,
+    folder: Option<PathBuf>,
+    extra_directories: Vec<PathBuf>,
     ssh: Option<String>,
     engine: Option<String>,
     model: Option<String>,
@@ -193,16 +221,23 @@ struct Options {
     yolo: bool,
     last: bool,
     resume_id: Option<String>,
+    fork: bool,
     all: bool,
     json: bool,
     json_stream: bool,
-    /// `sessions wait`: the observation deadline, in seconds.
+    /// The turn or observation deadline, in seconds.
     timeout: Option<u32>,
+    turn_limits: print::Limits,
     output_schema: Option<PathBuf>,
     output: Option<PathBuf>,
+    images: Vec<PathBuf>,
     force: bool,
+    yes: bool,
+    check_update: bool,
     print: bool,
+    initial_prompt: Option<String>,
     ephemeral: bool,
+    archived: bool,
     review: Option<review::Target>,
     debug: bool,
     /// `mcp add`: a remote server's address, and its `--header` and `--env` pairs in order.
@@ -236,44 +271,52 @@ fn lang_of(option: &str, value: &str) -> Result<i18n::Lang, String> {
 
 /// The language the command line asks for, read before anything else so that even the
 /// usage and the errors of the other options speak it.
-fn lang_option(args: &[String]) -> Result<Option<i18n::Lang>, String> {
+fn lang_option(args: &[impl AsRef<str>]) -> Result<Option<i18n::Lang>, String> {
     early_value(args, "--lang")?
         .map(|value| lang_of("--lang", value))
         .transpose()
 }
 
-/// The arguments that may be orcli's options: those before `--`, after which every
-/// word is the command of `mcp add`, its own options included.
-fn options_part(args: &[String]) -> &[String] {
-    let end = args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
-    &args[..end]
+/// Read options before parsing, skipping option values and respecting `--`.
+fn early_arguments(args: &[impl AsRef<str>]) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut args = args.iter().map(AsRef::as_ref);
+    std::iter::from_fn(move || {
+        let arg = args.next()?;
+        if arg == "--" {
+            return None;
+        }
+        let value = if completions::takes_value(arg) {
+            args.next()
+        } else {
+            None
+        };
+        Some((arg, value))
+    })
 }
 
 /// Read a value before parsing localized help, errors and the rest of the options.
-fn early_value<'a>(args: &'a [String], option: &str) -> Result<Option<&'a str>, String> {
+fn early_value<'a>(args: &'a [impl AsRef<str>], option: &str) -> Result<Option<&'a str>, String> {
     let mut chosen = None;
-    let mut args = options_part(args).iter();
-    while let Some(arg) = args.next() {
-        if completions::takes_value(arg) {
-            let value = args.next();
-            if arg == option {
-                chosen = Some(
-                    value
-                        .ok_or_else(|| trf!("{arg} expects a value", "{arg} attend une valeur"))?
-                        .as_str(),
-                );
-            }
+    for (arg, value) in early_arguments(args) {
+        if arg == option {
+            chosen = Some(
+                value.ok_or_else(|| trf!("{arg} expects a value", "{arg} attend une valeur"))?,
+            );
         }
     }
     Ok(chosen)
 }
 
+fn help_asked(args: &[String]) -> bool {
+    early_arguments(args)
+        .take_while(|(arg, _)| !matches!(*arg, "-p" | "--print"))
+        .any(|(arg, _)| matches!(arg, "-h" | "--help"))
+}
+
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut options = Options::default();
     let mut args = args.into_iter();
+    let mut literal_prompt = false;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -282,6 +325,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         match arg.as_str() {
             "--harness" => options.harness = Some(value()?.into()),
             "--data" => options.data = Some(value()?.into()),
+            "--cd" => options.folder = Some(value()?.into()),
+            "--add-dir" => options.extra_directories.push(value()?.into()),
             "--ssh" => {
                 let host = value()?;
                 if host.is_empty()
@@ -312,6 +357,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => options.yolo = true,
             "-c" | "--continue" | "--last" => options.last = true,
             "-s" | "--session" | "--resume" => options.resume_id = Some(value()?),
+            "--fork" => options.fork = true,
             "--all" => options.all = true,
             "--json" => options.json = true,
             "--json-stream" => options.json_stream = true,
@@ -341,11 +387,46 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                 }
                 options.output_schema = Some(file.into());
             }
+            "--max-cost" => {
+                options.turn_limits.max_cost = Some(
+                    value()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|cost| cost.is_finite() && *cost > 0.0)
+                        .ok_or_else(|| {
+                            tr!(
+                                "--max-cost expects a finite positive amount in US dollars",
+                                "--max-cost attend un montant positif et fini en dollars US"
+                            )
+                            .to_owned()
+                        })?,
+                );
+            }
+            "--max-steps" => {
+                options.turn_limits.max_steps = Some(
+                    value()?
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|steps| *steps > 0)
+                        .ok_or_else(|| {
+                            tr!(
+                                "--max-steps expects a positive whole number of steps",
+                                "--max-steps attend un nombre entier positif d’étapes"
+                            )
+                            .to_owned()
+                        })?,
+                );
+            }
             "-o" | "--output" => options.output = Some(value()?.into()),
+            "-i" | "--image" => options.images.push(value()?.into()),
             "--force" => options.force = true,
+            "--yes" => options.yes = true,
+            "--check" => options.check_update = true,
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
+            "-h" | "--help" if options.print => options.positional.push(arg),
             "--ephemeral" => options.ephemeral = true,
+            "--archived" => options.archived = true,
             "--base" | "--commit" | "--uncommitted" => {
                 if options.review.is_some() {
                     return Err(review_scope_usage().to_owned());
@@ -372,13 +453,24 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--header" => options.headers.push(mcp::pair(&arg, &value()?)?),
             "--env" => options.env.push(mcp::pair(&arg, &value()?)?),
             "--source" => options.source = one_of(&arg, value()?, &mcp::SOURCES)?,
-            // What follows is words, never options: the command of `mcp add`.
-            "--" => options.positional.extend(args.by_ref()),
+            // What follows is words, never options: a prompt or the command of `mcp add`.
+            "--" => {
+                literal_prompt = options.positional.is_empty();
+                options.positional.extend(args.by_ref());
+            }
             flag if flag.starts_with("--") => {
                 return Err(trf!("unknown option: {flag}", "option inconnue : {flag}"))
             }
             _ => options.positional.push(arg),
         }
+    }
+    if !options.print
+        && options
+            .positional
+            .first()
+            .is_some_and(|word| literal_prompt || !completions::is_command(word))
+    {
+        options.initial_prompt = Some(std::mem::take(&mut options.positional).join(" "));
     }
     if options.yolo && options.mode.as_deref().is_some_and(|mode| mode != "full") {
         return Err(tr!(
@@ -396,6 +488,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         )
         .to_owned());
     }
+    if options.fork
+        && (options.resume_id.is_none() && !options.last
+            || !options.print && !options.positional.is_empty())
+    {
+        return Err(tr!(
+            "--fork requires --continue or --session",
+            "--fork exige --continue ou --session"
+        )
+        .to_owned());
+    }
     if options.json_stream && (!options.print || options.json) {
         return Err(tr!(
             "--json-stream needs -p and cannot be combined with --json",
@@ -405,6 +507,28 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     }
     if options.output_schema.is_some() && !options.print {
         return Err(tr!("--output-schema needs -p", "--output-schema demande -p").to_owned());
+    }
+    if options.turn_limits.active() && !options.print {
+        return Err(tr!(
+            "--max-cost and --max-steps need -p",
+            "--max-cost et --max-steps demandent -p"
+        )
+        .to_owned());
+    }
+    if !options.extra_directories.is_empty()
+        && (options.last
+            || options.resume_id.is_some()
+            || options.ssh.is_some()
+            || !options.print && !options.positional.is_empty())
+    {
+        return Err(tr!(
+            "--add-dir requires a new local Kernel session",
+            "--add-dir exige une nouvelle session Kernel locale"
+        )
+        .to_owned());
+    }
+    if !options.images.is_empty() && !options.print {
+        return Err(tr!("--image needs -p", "--image demande -p").to_owned());
     }
     if options.ephemeral {
         if !options.print {
@@ -434,24 +558,57 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         _ => None,
     };
     let session_export = session_action == Some("export");
-    if options.print && matches!(session_action, Some("list" | "export" | "wait")) {
+    if options.print
+        && matches!(
+            session_action,
+            Some("list" | "export" | "wait" | "delete" | "archive" | "unarchive")
+        )
+    {
         return Err(tr!(
             "sessions cannot be combined with -p",
             "sessions ne se combine pas avec -p"
         )
         .to_owned());
     }
-    if options.timeout.is_some() && session_action != Some("wait") {
+    if options.archived && (!options.print && session_action != Some("list") || options.ephemeral) {
         return Err(tr!(
-            "--timeout needs sessions wait",
-            "--timeout demande sessions wait"
+            "--archived needs -p or sessions list and cannot be combined with --ephemeral",
+            "--archived demande -p ou sessions list et ne se combine pas avec --ephemeral"
         )
         .to_owned());
     }
-    if options.output.is_some() && !(options.print || session_export) {
+    if options.yes && session_action != Some("delete") {
         return Err(tr!(
-            "--output needs -p or sessions export",
-            "--output demande -p ou sessions export"
+            "--yes needs sessions delete",
+            "--yes demande sessions delete"
+        )
+        .to_owned());
+    }
+    if options.check_update
+        && (options.print
+            || !matches!(options.positional.as_slice(), [command] if command == "update" || command == "upgrade"))
+    {
+        return Err(tr!(
+            "--check requires update or upgrade without a version",
+            "--check demande update ou upgrade sans numéro de version"
+        )
+        .to_owned());
+    }
+    if options.timeout.is_some() && !options.print && session_action != Some("wait") {
+        return Err(tr!(
+            "--timeout needs -p or sessions wait",
+            "--timeout demande -p ou sessions wait"
+        )
+        .to_owned());
+    }
+    let review_command = options
+        .positional
+        .first()
+        .is_some_and(|word| word == "review");
+    if options.output.is_some() && !(options.print || session_export || review_command) {
+        return Err(tr!(
+            "--output needs -p, review, or sessions export",
+            "--output demande -p, review ou sessions export"
         )
         .to_owned());
     }
@@ -481,6 +638,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--source va avec mcp auth, mcp logout ou mcp test"
         )
         .to_owned());
+    }
+    if !options.print && options.positional.len() > 1 && options.positional[0] == "review" {
+        let instructions = options.positional.split_off(1).join(" ");
+        if options.review.is_some() || instructions.trim().is_empty() {
+            return Err(review_scope_usage().to_owned());
+        }
+        options.review = Some(review::Target::Custom(instructions));
     }
     if options.review.is_some() {
         if options.print || options.positional != ["review"] {
@@ -535,10 +699,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             )
             .to_owned());
         }
-        if options.data.is_some() || options.harness.is_some() {
+        if options.data.is_some() || options.harness.is_some() || options.folder.is_some() {
             return Err(tr!(
-                "--ssh cannot be combined with --data or --harness",
-                "--ssh ne se combine pas avec --data ni --harness"
+                "--ssh cannot be combined with --data, --harness or --cd",
+                "--ssh ne se combine pas avec --data, --harness ni --cd"
             )
             .to_owned());
         }
@@ -568,8 +732,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 
 fn review_scope_usage() -> &'static str {
     tr!(
-        "Review requires exactly one of --base <ref>, --commit <ref>, or --uncommitted",
-        "La revue exige une seule option parmi --base <réf>, --commit <réf> et --uncommitted"
+        "Review requires exactly one scope: --base <ref>, --commit <ref>, --uncommitted, or review instructions",
+        "La revue exige un seul périmètre : --base <réf>, --commit <réf>, --uncommitted ou des consignes de revue"
     )
 }
 
@@ -985,6 +1149,13 @@ fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
 }
 
 fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
+    if !options.extra_directories.is_empty() {
+        return Err(tr!(
+            "--add-dir is currently available in print mode (-p)",
+            "--add-dir est actuellement disponible en mode sans interface (-p)"
+        )
+        .to_owned());
+    }
     let endpoint = endpoint(options)?;
     let mode = session_mode(options, endpoint.kind())?;
     let engine = match (endpoint.kind(), options.engine.as_deref()) {
@@ -1021,7 +1192,35 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
             user: install::user().ok(),
             chrome: options.chrome.clone(),
         },
+        options.initial_prompt.as_deref(),
+        options.fork,
     )
+}
+
+fn extra_directories(options: &Options) -> Result<Vec<String>, String> {
+    options
+        .extra_directories
+        .iter()
+        .map(|directory| {
+            let absolute = std::path::absolute(directory).map_err(|error| {
+                let directory = directory.display();
+                trf!(
+                    "could not resolve folder {directory}: {error}",
+                    "impossible de résoudre le dossier {directory} : {error}"
+                )
+            })?;
+            absolute
+                .into_os_string()
+                .into_string()
+                .map_err(|directory| {
+                    let directory = Path::new(&directory).display();
+                    trf!(
+                        "folder path is not valid UTF-8: {directory}",
+                        "le chemin du dossier n’est pas en UTF-8 valide : {directory}"
+                    )
+                })
+        })
+        .collect()
 }
 
 /// `-p`: a prompt from the command line, standard input, or both.
@@ -1030,8 +1229,26 @@ fn print_turn(options: &Options) -> Result<u8, String> {
     let mut stdin = std::io::stdin();
     let mut input = String::new();
     if !std::io::IsTerminal::is_terminal(&stdin) {
-        std::io::Read::read_to_string(&mut stdin, &mut input)
-            .map_err(|e| trf!("standard input: {e}", "entrée standard : {e}"))?;
+        std::thread::scope(|scope| {
+            let (done, reading) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                if reading.recv_timeout(std::time::Duration::from_millis(500))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    eprintln!(
+                        "{}",
+                        tr!(
+                            "Waiting for standard input to close before sending the prompt.",
+                            "En attente de la fermeture de l’entrée standard avant l’envoi de la consigne."
+                        )
+                    );
+                }
+            });
+            let read = std::io::Read::read_to_string(&mut stdin, &mut input);
+            let _ = done.send(());
+            read
+        })
+        .map_err(|e| trf!("standard input: {e}", "entrée standard : {e}"))?;
     }
     let prompt = match prompt.trim() {
         "" => input.trim().to_owned(),
@@ -1090,7 +1307,16 @@ fn run_turn(
             Ok(document)
         })
         .transpose()?;
+    let images = tui::attachment::from_paths(&options.images)?;
+    let extra_directories = extra_directories(options)?;
     let endpoint = endpoint(options)?;
+    if !images.is_empty() && endpoint.kind() == install::HarnessKind::Bash {
+        return Err(tr!(
+            "--image requires the Kernel harness",
+            "--image exige le harness Kernel"
+        )
+        .to_owned());
+    }
     let mode = if review_scope.is_some() {
         "plan".to_owned()
     } else {
@@ -1108,6 +1334,13 @@ fn run_turn(
             placement: options.placement.clone(),
             workers: options.workers,
             ephemeral: options.ephemeral,
+            archived: options.archived,
+            fork: options.fork,
+            timeout: options
+                .timeout
+                .map(|seconds| std::time::Duration::from_secs(u64::from(seconds))),
+            limits: options.turn_limits,
+            extra_directories,
             format: match (options.json, options.json_stream) {
                 (_, true) => print::Format::JsonStream,
                 (true, false) => print::Format::Json,
@@ -1120,6 +1353,7 @@ fn run_turn(
                 .or(options.last.then_some(print::Resume::Last)),
             output: options.output.clone(),
             output_schema,
+            images,
             review_scope,
         },
     )
@@ -1147,12 +1381,17 @@ pub fn say(text: impl std::fmt::Display) {
 }
 
 fn main() -> ExitCode {
+    // Choose the language from still-readable arguments before reporting a bad OS argument.
+    let env = std::env::var("ORCLI_LANG").ok();
+    i18n::set(i18n::chosen(None, env.as_deref()));
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let readable: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    let lang = lang_option(&readable);
+    if let Ok(lang) = lang {
+        i18n::set(i18n::chosen(lang, env.as_deref()));
+    }
     // An argument that is not UTF-8 is refused by name rather than with a panic.
-    let args: Vec<String> = match std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.into_string())
-        .collect()
-    {
+    let args: Vec<String> = match args.into_iter().map(|arg| arg.into_string()).collect() {
         Ok(args) => args,
         Err(arg) => {
             let arg = arg.to_string_lossy();
@@ -1166,17 +1405,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // The language first: everything orcli says follows it, the usage included.
-    let env = std::env::var("ORCLI_LANG").ok();
-    i18n::set(i18n::chosen(None, env.as_deref()));
-    let lang = match lang_option(&args) {
+    let lang = match lang {
         Ok(lang) => lang,
         Err(error) => {
             eprintln!("{error}\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
-    i18n::set(i18n::chosen(lang, env.as_deref()));
     let defaults = early_value(&args, "--profile").and_then(|profile| {
         let profile = profile
             .map(str::to_owned)
@@ -1195,10 +1430,7 @@ fn main() -> ExitCode {
         }
     };
     i18n::set(i18n::chosen(lang.or(defaults.lang), env.as_deref()));
-    if options_part(&args)
-        .iter()
-        .any(|arg| arg == "--help" || arg == "-h")
-    {
+    if help_asked(&args) {
         say(usage());
         return ExitCode::SUCCESS;
     }
@@ -1213,6 +1445,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(folder) = &options.folder {
+        if let Err(error) = std::env::set_current_dir(folder) {
+            let folder = folder.display();
+            return command_exit(Err(trf!(
+                "could not enter working folder {folder}: {error}",
+                "impossible d’entrer dans le dossier de travail {folder} : {error}"
+            )));
+        }
+    }
     options.engine = options.engine.or(defaults.engine);
     options.model = options.model.or(defaults.model);
     options.effort = options.effort.or(defaults.effort);
@@ -1258,6 +1499,10 @@ fn main() -> ExitCode {
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
         ["sessions", "list"] => sessions::list(&options),
+        ["sessions", "delete", id] => sessions::delete(&options, id),
+        ["sessions", action @ ("archive" | "unarchive"), id] => {
+            sessions::archive(&options, id, *action == "archive")
+        }
         ["sessions", "export", id, path @ ..] if path.len() <= 1 => {
             sessions::export(&options, id, path.first().copied().map(Path::new))
         }
@@ -1276,9 +1521,21 @@ fn main() -> ExitCode {
         ["mcp", "auth", name] => mcp_auth(&options, name, false),
         ["mcp", "logout", name] => mcp_auth(&options, name, true),
         ["completions", shell] => completions::script(shell).map(say),
-        ["check-package", folder] => check_package(Path::new(folder)),
+        ["check-package", folder] => {
+            interrupt::catch();
+            let result = check_package(Path::new(folder));
+            let exit = command_exit(result.map(|()| 0));
+            return if interrupt::caught() {
+                ExitCode::from(130)
+            } else {
+                exit
+            };
+        }
         ["__install-release"] => install::home()
             .and_then(|home| upgrade::install_release(&home))
+            .map(say),
+        ["upgrade" | "update"] if options.check_update => install::home()
+            .and_then(|home| upgrade::check(&home))
             .map(say),
         ["upgrade" | "update"] => upgrade(None),
         ["upgrade" | "update", version] => upgrade(Some(version)),
@@ -1513,6 +1770,30 @@ mod tests {
     }
 
     #[test]
+    fn interactive_arguments_fill_the_draft_with_or_without_a_resume() {
+        let parse = |args: &[&str]| super::parse(args.iter().map(|arg| (*arg).into())).unwrap();
+        for args in [
+            &["text to edit"][..],
+            &["-c", "text", "to", "edit"][..],
+            &["-s", "past", "text to edit"][..],
+        ] {
+            let options = parse(args);
+            assert_eq!(options.initial_prompt.as_deref(), Some("text to edit"));
+            assert!(options.positional.is_empty());
+        }
+        assert!(parse(&["-c", "text"]).last);
+        assert_eq!(
+            parse(&["-s", "past", "text"]).resume_id.as_deref(),
+            Some("past")
+        );
+        assert_eq!(parse(&["status"]).positional, ["status"]);
+        assert_eq!(
+            parse(&["--", "status", "-h"]).initial_prompt.as_deref(),
+            Some("status -h")
+        );
+    }
+
+    #[test]
     fn yolo_is_the_full_mode_and_resume_takes_its_flags() {
         let options = parse(["resume", "--yolo", "--last", "--all"].map(String::from)).unwrap();
         assert!(options.yolo && options.last && options.all);
@@ -1530,6 +1811,33 @@ mod tests {
         assert_eq!(options.positional, ["dis", "bonjour"]);
         assert_eq!(options.mode.as_deref(), Some("auto"));
         assert!(parse(["--print".to_owned()]).unwrap().print);
+    }
+
+    #[test]
+    fn print_only_output_options_have_localized_conflict_messages() {
+        for (args, en, fr) in [
+            (
+                &["--json-stream"][..],
+                "--json-stream needs -p and cannot be combined with --json",
+                "--json-stream demande -p et ne se combine pas avec --json",
+            ),
+            (
+                &["-p", "--json-stream", "--json", "hello"][..],
+                "--json-stream needs -p and cannot be combined with --json",
+                "--json-stream demande -p et ne se combine pas avec --json",
+            ),
+            (
+                &["-o", "answer.txt"][..],
+                "--output needs -p, review, or sessions export",
+                "--output demande -p, review ou sessions export",
+            ),
+        ] {
+            for (lang, expected) in [(i18n::Lang::En, en), (i18n::Lang::Fr, fr)] {
+                let error =
+                    i18n::with(lang, || parse(args.iter().map(|arg| (*arg).into()))).unwrap_err();
+                assert_eq!(error, expected);
+            }
+        }
     }
 
     #[test]

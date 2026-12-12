@@ -16,6 +16,7 @@
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 pub(crate) mod activity;
 mod app;
+pub(crate) mod attachment;
 pub(crate) use app::new_task_id;
 pub(crate) use app::open_page;
 mod catalog;
@@ -81,7 +82,12 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(250);
 
 /// Opens the session on the chosen endpoint and runs it until the user leaves.
-pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
+pub fn run(
+    endpoint: &Endpoint,
+    mut settings: Settings,
+    draft: Option<&str>,
+    fork: bool,
+) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
             "orcli opens in an interactive terminal; for a script, see `orcli help`",
@@ -91,6 +97,10 @@ pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
     }
     let (tx, rx) = channel();
     let events = tx.clone();
+    let bash = endpoint.kind() == crate::install::HarnessKind::Bash;
+    if fork && bash {
+        return Err(crate::print::fork_unavailable());
+    }
     // The interface opens once the daemon has said its protocol; until then, a line says why
     // nothing shows yet.
     let daemon = Arc::new(endpoint.start_waiting(
@@ -107,8 +117,29 @@ pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
             )
         },
     )?);
+    if fork {
+        let (resume, folder) = match settings.resume.take() {
+            Some(Resume::Id(id)) => (crate::print::Resume::Id(id), None),
+            Some(Resume::Last { all }) => (
+                crate::print::Resume::Last,
+                (!all).then_some(settings.folder.as_path()),
+            ),
+            _ => {
+                return Err(tr!(
+                    "--fork requires --continue or --session",
+                    "--fork exige --continue ou --session"
+                )
+                .to_owned())
+            }
+        };
+        let id = crate::print::fork_resume(&daemon, &resume, folder)?;
+        settings.resume = Some(Resume::Id(id));
+    }
     let mut app = App::new(Some(daemon), tx.clone(), settings);
-    app.bash_harness = endpoint.kind() == crate::install::HarnessKind::Bash;
+    if let Some(draft) = draft {
+        app.editor.set(draft.to_owned());
+    }
+    app.bash_harness = bash;
 
     // `init` also restores the terminal if orcli panics.
     let mut terminal = ratatui::init();

@@ -109,9 +109,15 @@ orcli -s <id> -p <prompt>   Continues a specific session for one turn
 orcli review --base main --json
 orcli review --commit <ref>
 orcli review --uncommitted
+orcli review "inspect the CLI argument handling"
 orcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 orcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 orcli call <method> [JSON] One raw RPC call, its answer on stdout
+orcli sessions list [--all] [--archived] [--json]
+orcli sessions export <id> [--json] [-o <file>]
+orcli sessions archive <id>
+orcli sessions unarchive <id>
+orcli sessions delete <id> [--yes]
 orcli mcp list [--json]    The MCP servers of your file and of this folder, with their status and source
 orcli mcp add <name> --url <url> [--header name=value]...
 orcli mcp add <name> [--env name=value]... -- <command>...
@@ -129,18 +135,53 @@ orcli harness update       Installs the newest harness published on the releases
                                and harness.json; the previous package stays in harness/
 orcli upgrade [<version>]  Updates orcli from its releases, then its harness, as `opencode upgrade`
                                (alias: update). An orcli build from the sources only updates its harness
+orcli update --check       Shows installed versions and whether an update is available without installing it
 ```
+
+Pass a prompt without `-p` to open the interactive composer with an editable draft, for example
+`orcli "summarize the changes"`. The same works with `-c` or `-s <id>`. Press Enter to send it.
+Use `--` before a draft that starts with a command name, as in `orcli -- status of the tests`.
+
+Use `orcli --cd ../project` to work from another folder. In print mode and when resuming the
+latest session with `-c`, that folder plays the same role as the current working directory.
+
+An update leaves active daemon turns running. The CLI asks a daemon using the previous build
+to stop only when opening another connection. An explicit `orcli upgrade <version>` can
+return an installer-managed CLI to an earlier published version and its compatible harness.
+
+Use `orcli sessions list --json` for session IDs, folders, titles, status, archive flags, and
+`updatedAtMs` (Unix milliseconds when available). Add `--all` for every folder and
+`--archived` to include archived sessions. `sessions export` uses the same transcript as
+`/export`. Kernel session deletion removes its transcript, its worktree and uncommitted changes
+after confirmation. Pass `--yes` for a script that has already confirmed deletion.
 
 Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
 session reports an error on stderr and exits nonzero. A `-p` run closes its session once the turn
 ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
 the turn, and the commands it runs, before orcli exits with code 130.
 
+On Kernel, use `orcli -s <id> --fork` or `orcli -c --fork -p "try a continuation"` to continue
+from a copy of the session's latest checkpoint. The original does not receive a new turn.
+Print mode reports the copy's ID in the text summary and in JSON's `taskId`.
+
 Use `orcli -p --ephemeral "summarize the changes"` for a fresh one-shot run on a local Kernel
 harness that advertises `ephemeralSessionProtocol: 1`. The prompt and transcript stay in the
 daemon's memory. The session is absent from session lists and cannot be resumed, including after
 failure or cancellation. `--continue`, `--session`, and `--workers` are incompatible with this
 option. Standard output, `--output`, and workspace writes follow their usual behavior.
+
+Use `orcli -p --archived "summarize the changes"` on Kernel to retain the session in the
+archives, even if the turn fails. It remains available by ID with `-s`. Use `--timeout <seconds>`
+to change the turn's time limit from its default of 3600 seconds.
+
+With a Kernel supporting turn limits, `--max-cost <dollars>` and `--max-steps <count>`
+pass limits to the daemon on new or resumed print turns. On a new Kernel print session,
+repeat `--add-dir <folder>` to request access to additional folders. The daemon decides
+whether it can grant access. Older daemons report an error if they cannot apply the option.
+
+Attach images to a Kernel print turn with `orcli -p "describe these images" -i one.png -i two.jpg`.
+PNG, JPEG, GIF, and WebP files use the same limits as the interactive composer, up to 10 images
+and 3.75 MB per image after scaling, with a longest side of 3000 pixels.
 
 Engine and provider retention is separate from the Orcharness session store. Engine history,
 provider logs, daemon diagnostics, and orcli RPC debug logs follow their own settings.
@@ -177,6 +218,7 @@ Run `orcli review` from inside a Git worktree with one of these scopes.
   against its first parent.
 - `--uncommitted` reviews staged, unstaged and untracked changes. The turn reads the live
   worktree and index, so keep both stable while it runs. A clean worktree needs no model turn.
+- A quoted instruction sets a custom review scope, such as a directory or behavior to inspect.
 
 A review starts a new read-only Plan session at the root of the current worktree. The
 model's findings are text on stdout, or in the `result` field with `--json`. Use the exit

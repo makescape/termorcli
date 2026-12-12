@@ -83,7 +83,7 @@ fn ssh_reconnects_to_the_same_running_turn_without_opening_local_data() {
         sessions,
         serde_json::json!([{
             "id": "remote-turn", "folder": "/srv/remote/project",
-            "status": "running", "title": "Remote turn"
+            "status": "running", "title": "Remote turn", "archived": false, "updatedAtMs": null
         }])
     );
     let exported = cli_with_ssh(dir.path())
@@ -180,6 +180,7 @@ fn cli_with_daemon(dir: &Path) -> Command {
     let protocol = orcharness_rpc::PROTOCOL_VERSION;
     let script = format!("#!/bin/sh\nprotocol={protocol}\n")
         + r#"
+resume_repo=$(cat resume-repo 2>/dev/null || pwd)
 while IFS= read -r line; do
     id=${line#*'"id":'}
     id=${id%%,*}
@@ -187,24 +188,82 @@ while IFS= read -r line; do
         *'"method":"harness_status"'*)
             schema_protocol=1
             if [ -f no-schema-protocol ]; then schema_protocol=null; fi
-            result="{\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1,\"outputSchemaProtocol\":$schema_protocol}"
+            grants=2
+            limits=2
+            if [ -f no-extra-directories ]; then grants=null; fi
+            if [ -f no-turn-limits ]; then limits=null; fi
+            result="{\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1,\"outputSchemaProtocol\":$schema_protocol,\"sessionMetadataProtocol\":1,\"extraDirectoriesProtocol\":$grants,\"turnLimitsProtocol\":$limits}"
             ;;
         *'"method":"harness_answer"'*)
             printf '%s\n' "$line" >> answer.log
-            printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+            case "$line" in
+                *'"cardId":"refused-answer"'*)
+                    printf '{"id":%s,"error":"fixture refused answer"}\n' "$id"
+                    continue
+                    ;;
+                *'"cardId":"worker"'*|*'"cardId":"foreign-card"'*) ;;
+                *) printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task" ;;
+            esac
             result=null
             ;;
+        *'"method":"fixture_echo"'*)
+            printf '%s\n' "$line" > call.json
+            result=${line#*'"params":'}
+            result=${result%\}}
+            ;;
         *'"method":"server_version"'*) result='"test"' ;;
-        *'"method":"subscribe"'*) result='{}' ;;
+        *'"method":"subscribe"'*) result='{"tasks":[]}' ;;
+        *'"method":"harness_sessions"'*)
+            result='[]'
+            case "$line:$(cat archive.log 2>/dev/null)" in
+                *'"includeArchived":true'*':true') archived=true ;;
+                *':true') archived=hidden ;;
+                *) archived=false ;;
+            esac
+            if [ "$archived" != hidden ]; then
+                result="[{\"taskId\":\"previous-codex\",\"repo\":\"$resume_repo\",\"title\":\"Fixture\",\"updatedAtMs\":1700,\"archived\":$archived}]"
+            fi
+            ;;
+        *'"method":"harness_session_archive_set"'*)
+            printf '%s\n' "$line" >> mutations.log
+            case "$line" in
+                *'"archived":true'*) printf 'true\n' > archive.log ;;
+                *) printf 'false\n' > archive.log ;;
+            esac
+            result=null
+            ;;
+        *'"method":"harness_fork_task"'*)
+            printf '%s\n' "$line" > fork.json
+            fork=${line#*'"forkId":"'}
+            fork=${fork%%'"'*}
+            result="{\"taskId\":\"$fork\",\"repo\":\"$resume_repo\",\"worktree\":true}"
+            ;;
+        *'"method":"harness_delete"'*)
+            printf '%s\n' "$line" >> mutations.log
+            result=null
+            ;;
         *'"method":"harness_engines"'*) result='[{"id":"first","accounts":false},{"id":"test","accounts":false}]' ;;
         *'"method":"harness_folder_kind"'*) result='{"kind":"worktree"}' ;;
         *'"method":"harness_provider_instances"'*|*'"method":"harness_models"'*) result='[]' ;;
         *'"method":"harness_journal"'*)
             result='[]'
             case "$line" in
+                *'"checkpoint.created"'*'"taskId":"previous-codex"'*)
+                    if [ ! -f no-checkpoint ]; then
+                        result='[{"kind":"checkpoint.created","turn":7,"payload":{"commit":"ddbd9d2a0b1c"}}]'
+                    fi
+                    ;;
                 *'"engine.message"'*) result="$(cat schema-journal.json)" ;;
-                *'"kind":"task.created"'*'"taskId":"previous-codex"'*)
-                    result="[{\"taskId\":\"previous-codex\",\"kind\":\"task.created\",\"payload\":{\"repo\":\"$PWD\",\"engine\":\"codex\"}}]"
+                *'"kind":"task.created"'*'"taskId":"previous-codex"'*|*'"beforeSeq":null'*)
+                    result="[{\"seq\":1,\"taskId\":\"previous-codex\",\"kind\":\"task.created\",\"payload\":{\"repo\":\"$resume_repo\",\"engine\":\"codex\",\"account\":\"fixture-account\"}}]"
+                    ;;
+                *'"kind":"task.engine_changed"'*'"taskId":"previous-codex"'*)
+                    result='[{"kind":"task.engine_changed","taskId":"previous-codex","payload":{"to":"codex","toAccount":"current-account","toInstance":"fixture-instance"}}]'
+                    ;;
+                *'"kind":"task.archive_set"'*'"taskId":"previous-codex"'*)
+                    if [ "$(cat archive.log 2>/dev/null)" = true ]; then
+                        result='[{"kind":"task.archive_set","taskId":"previous-codex","payload":{"archived":true}}]'
+                    fi
                     ;;
                 *'"kind":"task.created"'*)
                     case "$(cat start.json 2>/dev/null)" in
@@ -240,6 +299,7 @@ while IFS= read -r line; do
         *'"method":"harness_stop"'*) printf '%s\n' "$line" >> stop.log; result=true ;;
         *'"method":"harness_close"'*)
             printf '%s\n' "$line" >> close.log
+            printf '%s\n' "$line" >> mutations.log
             printf '{"event":{"type":"status","taskId":"%s","state":"closed"}}\n' "$task"
             result=null
             ;;
@@ -248,6 +308,42 @@ while IFS= read -r line; do
             task=${line#*'"taskId":"'}
             task=${task%%'"'*}
             printf '%s\n' "$line" > start.json
+            case "$line" in
+                *'"consigne":"refused start"'*)
+                    printf '{"id":%s,"error":"fixture refused start"}\n' "$id"
+                    continue
+                    ;;
+                *'"consigne":"refused grants"'*)
+                    printf '{"id":%s,"error":"fixture refused extra directories"}\n' "$id"
+                    continue
+                    ;;
+                *'"consigne":"turn cap reached"'*)
+                    printf '{"event":{"type":"status","taskId":"%s","state":"failed","error":"fixture step cap reached"}}\n' "$task"
+                    printf '{"id":%s,"result":{}}\n' "$id"
+                    continue
+                    ;;
+                *'"consigne":"daemon disconnected"'*)
+                    printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+                    printf '{"id":%s,"result":{}}\n' "$id"
+                    exit 0
+                    ;;
+                *'"consigne":"task failed"'*)
+                    printf '{"event":{"type":"status","taskId":"%s","state":"failed","error":"fixture failed"}}\n' "$task"
+                    printf '{"id":%s,"result":{}}\n' "$id"
+                    continue
+                    ;;
+                *'"consigne":"task closed"'*)
+                    printf '{"event":{"type":"status","taskId":"%s","state":"closed"}}\n' "$task"
+                    printf '{"id":%s,"result":{}}\n' "$id"
+                    continue
+                    ;;
+                *'"consigne":"mixed requests"'*)
+                    printf '{"event":{"type":"card","card":{"id":"foreign-card","taskId":"unrelated","name":"command.once"}}}\n'
+                    printf '{"event":{"type":"question","question":{"id":"foreign-question","taskId":"unrelated"}}}\n'
+                    printf '{"event":{"type":"card","card":{"id":"worker","taskId":"%s-w1","name":"command.once"}}}\n' "$task"
+                    printf '{"event":{"type":"question","question":{"id":"worker-question","taskId":"%s-w1"}}}\n' "$task"
+                    ;;
+            esac
             case "$line" in
                 *'"outputSchema":{"type":"object"}'*)
                     printf '{"id":%s,"error":"outputSchema: object schemas require a properties object"}\n' "$id"
@@ -289,11 +385,13 @@ while IFS= read -r line; do
                 *'"consigne":"committed last"'*) two_messages=committed ;;
                 *'"consigne":"never ends"'*) two_messages=never ;;
                 *'"consigne":"asks a card"'*) two_messages=card ;;
+                *'"consigne":"refused answer"'*) two_messages=refused ;;
                 *) two_messages=no ;;
             esac
             result='{}'
             ;;
         *'"method":"harness_answer_question"'*'"answers":{}'*'"questionId":"q"'*)
+            printf '%s\n' "$line" >> question.log
             printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"tool","content":[{"type":"tool_result","toolUseId":"step","status":"ok"}]}]}}\n' "$task"
             if [ "$two_messages" = yes ]; then
                 printf '{"event":{"type":"delta","taskId":"%s","text":"réponse finale"}}\n' "$task"
@@ -303,9 +401,15 @@ while IFS= read -r line; do
             fi
             if [ "$two_messages" = card ]; then
                 printf '{"event":{"type":"card","card":{"id":"card-1","taskId":"%s","name":"command.once"}}}\n' "$task"
+            elif [ "$two_messages" = refused ]; then
+                printf '{"event":{"type":"card","card":{"id":"refused-answer","taskId":"%s","name":"command.once"}}}\n' "$task"
             elif [ "$two_messages" != never ]; then
                 printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
             fi
+            result='{}'
+            ;;
+        *'"method":"harness_answer_question"'*)
+            printf '%s\n' "$line" >> question.log
             result='{}'
             ;;
         *) exit 1 ;;
@@ -432,6 +536,7 @@ fn review_rejects_bad_scopes_and_conflicting_arguments_before_the_daemon() {
         &[][..],
         &["--base", "main", "--commit", "HEAD"],
         &["--uncommitted", "--uncommitted"],
+        &["--uncommitted", "custom instructions"],
         &["--base", "main", "--mode", "full"],
         &["--uncommitted", "--workers"],
         &["--uncommitted", "-p"],
@@ -548,6 +653,32 @@ fn review_runs_in_plan_from_the_git_root_and_keeps_findings_in_the_result() {
         "git diff --no-ext-diff --no-textconv {ancestor} {head} --"
     )));
     assert!(prompt.contains("without modifying files"));
+
+    let output = cli_with_daemon(dir.path())
+        .current_dir(&nested)
+        .args([
+            "review",
+            "inspect the command handling",
+            "--json",
+            "-o",
+            "report.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["scope"], serde_json::json!({"kind": "custom"}));
+    assert_eq!(answer["result"], "High: tracked.txt:1 fixture finding");
+    let report = std::fs::read_to_string(nested.join("report.txt")).unwrap();
+    assert_eq!(report, "High: tracked.txt:1 fixture finding");
+    let start: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("start.json")).unwrap()).unwrap();
+    assert_eq!(start["params"]["permissionMode"], "plan");
+    let prompt = start["params"]["consigne"].as_str().unwrap();
+    assert!(
+        prompt.contains("Scope: inspect the command handling"),
+        "{prompt}"
+    );
 
     let output = cli_with_daemon(dir.path())
         .current_dir(&repo)
@@ -836,6 +967,580 @@ fn piped_input_is_context_for_a_prompt_and_a_prompt_on_its_own() {
     }
 }
 
+#[test]
+fn an_open_stdin_announces_its_wait_then_adds_the_context() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::mpsc::channel;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = print_cli(dir.path())
+        .arg("review this")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = cli.stdin.take().unwrap();
+    let mut stderr = BufReader::new(cli.stderr.take().unwrap());
+    let (sent, received) = channel();
+    let read = std::thread::spawn(move || {
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        let _ = sent.send(line);
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).unwrap();
+        rest
+    });
+    let notice = received.recv_timeout(std::time::Duration::from_secs(3));
+    stdin.write_all(b"delayed context\n").unwrap();
+    drop(stdin);
+    let output = cli.wait_with_output().unwrap();
+    let rest = read.join().unwrap();
+    assert_eq!(
+        notice.unwrap(),
+        "Waiting for standard input to close before sending the prompt.\n"
+    );
+    assert!(output.status.success(), "{rest}");
+    let start: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("start.json")).unwrap()).unwrap();
+    assert_eq!(
+        start["params"]["consigne"],
+        "review this\n\n<stdin>\ndelayed context\n</stdin>"
+    );
+}
+
+#[test]
+fn help_after_print_is_prompt_text_and_help_before_print_is_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = print_cli(dir.path())
+        .args(["dis", "-h", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let start: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("start.json")).unwrap()).unwrap();
+    assert_eq!(start["params"]["consigne"], "dis -h --help");
+    for args in [&["-h"][..], &["-h", "-p", "dis"][..]] {
+        let output = cli_with_daemon(dir.path()).args(args).output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Open an interactive session"));
+    }
+}
+
+#[test]
+fn print_failures_have_a_diagnostic_and_one_final_json_result() {
+    use serde_json::Value;
+    for (prompt, english, french) in [
+        (
+            "daemon disconnected",
+            "the orcharness-kerneld daemon stopped",
+            "le daemon orcharness-kerneld s’est arrêté",
+        ),
+        ("task failed", "fixture failed", "fixture failed"),
+        ("task closed", "the task failed", "la tâche a échoué"),
+        (
+            "refused start",
+            "fixture refused start",
+            "fixture refused start",
+        ),
+        (
+            "refused answer",
+            "fixture refused answer",
+            "fixture refused answer",
+        ),
+        (
+            "never ends",
+            "the turn took too long",
+            "le tour a pris trop de temps",
+        ),
+    ] {
+        for (format, lang, prefix, expected) in [
+            ("--json", "en", "error: ", english),
+            ("--json-stream", "fr", "erreur : ", french),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let output = print_cli(dir.path())
+                .args([format, "--lang", lang, "--timeout", "1", prompt])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(said.contains(&format!("{prefix}{expected}")), "{said}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let values: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("one complete JSON object per line"))
+                .collect();
+            let answer = values.last().unwrap();
+            assert_eq!(answer["isError"], true, "{answer}");
+            assert_eq!(answer["error"], expected);
+            if format == "--json" {
+                assert_eq!(values.len(), 1);
+            } else {
+                assert_eq!(answer["type"], "result");
+                assert_eq!(values.iter().filter(|v| v["type"] == "result").count(), 1);
+            }
+            assert_eq!(dir.path().join("stop.log").exists(), prompt == "never ends");
+            if prompt == "refused start" {
+                assert!(!dir.path().join("close.log").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn print_handles_its_own_and_worker_requests_without_answering_a_foreign_session() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let output = print_cli(dir.path())
+        .args(["--json-stream", "mixed requests"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let read = |file| -> Vec<Value> {
+        std::fs::read_to_string(dir.path().join(file))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let cards = read("answer.log");
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["params"]["cardId"], "worker");
+    assert_eq!(cards[0]["params"]["decision"], "deny");
+    let questions = read("question.log");
+    let answered: Vec<_> = questions
+        .iter()
+        .map(|question| &question["params"])
+        .collect();
+    assert_eq!(
+        answered,
+        [
+            &json!({"questionId": "worker-question", "answers": {}}),
+            &json!({"questionId": "q", "answers": {}}),
+        ]
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("foreign-question"));
+}
+
+#[test]
+fn print_resume_uses_the_saved_engine_account_and_instance() {
+    use serde_json::Value;
+    for args in [&["-s", "previous-codex"][..], &["-c"][..]] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = print_cli(dir.path())
+            .args(args)
+            .args(["--engine", "test", "--json", "continue"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let start: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("start.json")).unwrap()).unwrap();
+        assert_eq!(start["method"], "harness_resume");
+        assert_eq!(start["params"]["taskId"], "previous-codex");
+        assert_eq!(start["params"]["engine"], "codex");
+        assert_eq!(start["params"]["account"], "current-account");
+        assert_eq!(start["params"]["instance"], "fixture-instance");
+    }
+    for (language, message) in [
+        ("en", "no session missing in the journal"),
+        ("fr", "aucune session missing dans le journal"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = print_cli(dir.path())
+            .args(["--lang", language, "-s", "missing", "continue"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(message), "{said}");
+        assert!(!dir.path().join("start.json").exists());
+    }
+}
+
+#[test]
+fn cd_applies_to_a_new_turn_and_to_the_latest_session_lookup() {
+    use serde_json::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("another folder");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(dir.path().join("resume-repo"), work.to_str().unwrap()).unwrap();
+    let read = || -> Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join("start.json")).unwrap()).unwrap()
+    };
+    let output = print_cli(dir.path())
+        .args(["--cd", "another folder", "new turn"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(read()["params"]["repo"], work.to_str().unwrap());
+    let output = print_cli(dir.path())
+        .args(["-c", "--cd", "another folder", "continue"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(read()["method"], "harness_resume");
+    assert_eq!(read()["params"]["taskId"], "previous-codex");
+    for (lang, expected) in [
+        ("en", "could not enter working folder nowhere"),
+        (
+            "fr",
+            "impossible d’entrer dans le dossier de travail nowhere",
+        ),
+    ] {
+        let output = print_cli(dir.path())
+            .args(["--lang", lang, "--cd", "nowhere", "never sent"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(expected), "{said}");
+        assert_eq!(read()["params"]["consigne"], "continue");
+    }
+}
+
+#[test]
+fn print_passes_extra_directories_and_turn_limits_only_to_a_capable_daemon() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("working");
+    std::fs::create_dir(&work).unwrap();
+    let output = print_cli(dir.path())
+        .args([
+            "--cd",
+            "working",
+            "--add-dir",
+            "folder not inspected",
+            "--add-dir",
+            "/another-folder",
+            "--max-cost",
+            "1.25",
+            "--max-steps",
+            "4",
+            "--json",
+            "new turn",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log = dir.path().join("start.json");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&log).unwrap()).unwrap() };
+    let start = read();
+    assert_eq!(
+        start["params"]["extraDirectories"],
+        json!([work.join("folder not inspected"), "/another-folder",])
+    );
+    assert_eq!(start["params"]["maxCostUsd"], 1.25);
+    assert_eq!(start["params"]["maxSteps"], 4);
+
+    let output = print_cli(dir.path())
+        .args([
+            "-s",
+            "previous-codex",
+            "--max-cost",
+            "2",
+            "--max-steps",
+            "5",
+            "--json",
+            "turn cap reached",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let resumed = read();
+    assert_eq!(resumed["method"], "harness_resume");
+    assert_eq!(resumed["params"]["maxCostUsd"], 2.0);
+    assert_eq!(resumed["params"]["maxSteps"], 5);
+    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failure["isError"], true);
+    assert_eq!(failure["error"], "fixture step cap reached");
+
+    let output = print_cli(dir.path())
+        .args(["--add-dir", "denied", "--json", "refused grants"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failure["isError"], true);
+    assert_eq!(failure["error"], "fixture refused extra directories");
+    std::fs::remove_file(&log).unwrap();
+
+    for (marker, option, argument, capability) in [
+        (
+            "no-extra-directories",
+            "--add-dir",
+            "extra",
+            "extraDirectoriesProtocol",
+        ),
+        ("no-turn-limits", "--max-cost", "1", "turnLimitsProtocol"),
+    ] {
+        std::fs::write(dir.path().join(marker), []).unwrap();
+        let output = print_cli(dir.path())
+            .args([option, argument, "--json-stream", "not sent"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(failure["type"], "result");
+        assert_eq!(failure["isError"], true);
+        assert!(failure["error"].as_str().unwrap().contains(capability));
+        assert!(!log.exists());
+    }
+
+    for args in [
+        &["--max-cost", "NaN"][..],
+        &["--max-cost", "inf"][..],
+        &["--max-cost", "-1"][..],
+        &["--max-steps", "0"][..],
+        &["--max-steps", "1.5"][..],
+        &["-c", "--add-dir", "extra"][..],
+    ] {
+        let output = print_cli(dir.path())
+            .args(args)
+            .arg("not sent")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!log.exists());
+    }
+}
+
+#[test]
+fn print_attaches_images_and_refuses_unsupported_inputs_before_the_turn() {
+    use serde_json::Value;
+    let dir = tempfile::tempdir().unwrap();
+    image::RgbImage::new(3180, 8)
+        .save(dir.path().join("wide.png"))
+        .unwrap();
+    image::RgbaImage::new(4, 4)
+        .save(dir.path().join("small.png"))
+        .unwrap();
+    std::fs::write(dir.path().join("invalid.png"), b"plain text").unwrap();
+    std::fs::write(dir.path().join("unsupported.txt"), b"plain text").unwrap();
+    let output = print_cli(dir.path())
+        .args(["describe", "-i", "wide.png", "--image", "small.png"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let path = dir.path().join("start.json");
+    let start: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let images = start["params"]["images"].as_array().unwrap();
+    assert_eq!(images.len(), 2);
+    for (image, name, prefix) in [
+        (&images[0], "image-1.jpg", "data:image/jpeg;base64,"),
+        (&images[1], "image-2.png", "data:image/png;base64,"),
+    ] {
+        assert_eq!(image["name"], name);
+        assert!(image["content"].as_str().unwrap().starts_with(prefix));
+    }
+
+    std::fs::remove_file(&path).unwrap();
+    for (file, message) in [
+        ("absent.png", "image #1 unreadable"),
+        ("invalid.png", "unsupported or invalid image: invalid.png"),
+        (
+            "unsupported.txt",
+            "unsupported or invalid image: unsupported.txt",
+        ),
+    ] {
+        let output = print_cli(dir.path())
+            .args(["describe", "-i", file])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        assert!(!path.exists());
+    }
+    let output = print_cli(dir.path())
+        .arg("describe")
+        .args(["-i", "small.png"].repeat(11))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("11 images in one message"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn session_archive_and_delete_use_the_durable_id_and_require_consent_for_deletion() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let cli = |args: &[&str]| cli_with_daemon(dir.path()).args(args).output().unwrap();
+    let list = |args: &[&str]| {
+        let output = cli(args);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let expected = json!({
+        "id": "previous-codex", "folder": dir.path(), "title": "Fixture", "status": "closed",
+        "archived": false, "updatedAtMs": 1700,
+    });
+    assert_eq!(list(&["sessions", "list", "--json"]), json!([expected]));
+    let output = cli(&["sessions", "archive", "previous-codex"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(list(&["sessions", "list", "--json"]), json!([]));
+    let mut archived = expected.clone();
+    archived["archived"] = json!(true);
+    assert_eq!(
+        list(&["sessions", "list", "--archived", "--json"]),
+        json!([archived])
+    );
+
+    let latest = cli(&["-c", "-p", "continue"]);
+    assert_eq!(latest.status.code(), Some(1), "{latest:?}");
+    assert!(!dir.path().join("start.json").exists());
+    let exact = cli(&["-s", "previous-codex", "-p", "continue"]);
+    assert!(exact.status.success(), "{exact:?}");
+    let output = cli(&["sessions", "unarchive", "previous-codex"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(list(&["sessions", "list", "--json"]), json!([expected]));
+
+    let refused = cli(&["sessions", "delete", "previous-codex"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("needs confirmation in a terminal"));
+    let mutations = dir.path().join("mutations.log");
+    assert!(!std::fs::read_to_string(&mutations)
+        .unwrap()
+        .contains("harness_delete"));
+    let deleted = cli(&["sessions", "delete", "previous-codex", "--yes"]);
+    assert!(deleted.status.success(), "{deleted:?}");
+    let raw = std::fs::read_to_string(&mutations).unwrap();
+    let request: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    assert_eq!(request["method"], "harness_delete");
+    assert_eq!(request["params"]["taskId"], "previous-codex");
+    for (lang, expected) in [
+        ("en", "unknown session: missing"),
+        ("fr", "session inconnue : missing"),
+    ] {
+        let output = cli(&["--lang", lang, "sessions", "archive", "missing"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[test]
+fn print_archives_the_task_after_closing_it_on_success_or_failure() {
+    use serde_json::Value;
+    for (prompt, code) in [("ok", 0), ("task failed", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = print_cli(dir.path())
+            .args(["--archived", "--json", prompt])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join("mutations.log")).unwrap();
+        let mutations: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(mutations.len(), 2);
+        assert_eq!(mutations[0]["method"], "harness_close");
+        assert_eq!(mutations[1]["method"], "harness_session_archive_set");
+        assert_eq!(mutations[1]["params"]["archived"], true);
+        assert_eq!(mutations[1]["params"]["taskId"], answer["taskId"]);
+    }
+}
+
+#[test]
+fn fork_print_continues_the_copy_without_sending_a_turn_to_the_source() {
+    use serde_json::Value;
+    for args in [&["-s", "previous-codex"][..], &["-c"][..]] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = print_cli(dir.path())
+            .args(args)
+            .args(["--fork", "--json", "try a continuation"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let read = |file| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.path().join(file)).unwrap()).unwrap()
+        };
+        let fork = read("fork.json");
+        assert_eq!(fork["params"]["taskId"], "previous-codex");
+        assert_eq!(fork["params"]["checkpoint"], "7");
+        let id = fork["params"]["forkId"].as_str().unwrap();
+        assert_ne!(id, "previous-codex");
+        let resumed = read("start.json");
+        assert_eq!(resumed["method"], "harness_resume");
+        assert_eq!(resumed["params"]["taskId"], id);
+        assert_eq!(resumed["params"]["account"], "current-account");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["taskId"], id);
+        let closed = std::fs::read_to_string(dir.path().join("close.log")).unwrap();
+        assert!(
+            closed.contains(id) && !closed.contains("previous-codex"),
+            "{closed}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = print_cli(dir.path())
+        .args(["--fork", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+    assert!(String::from_utf8_lossy(&invalid.stderr)
+        .contains("--fork requires --continue or --session"));
+    std::fs::write(dir.path().join("no-checkpoint"), []).unwrap();
+    let unavailable = print_cli(dir.path())
+        .args(["-c", "--fork", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(unavailable.status.code(), Some(1), "{unavailable:?}");
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("no checkpoint to fork"));
+    assert!(!dir.path().join("fork.json").exists());
+    assert!(!dir.path().join("start.json").exists());
+}
+
+#[test]
+fn status_and_call_emit_json_and_bad_commands_do_not_contact_the_daemon() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let output = cli_with_daemon(dir.path())
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["rpcProtocol"], orcharness_rpc::PROTOCOL_VERSION);
+
+    for (args, value) in [
+        (&["call", "fixture_echo"][..], Value::Null),
+        (
+            &["call", "fixture_echo", r#"{"x":[1]}"#][..],
+            json!({"x": [1]}),
+        ),
+    ] {
+        let output = cli_with_daemon(dir.path()).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            value
+        );
+    }
+    let call = dir.path().join("call.json");
+    std::fs::remove_file(&call).unwrap();
+    let output = cli_with_daemon(dir.path())
+        .args(["call", "fixture_echo", "not json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("params:"));
+    assert!(!call.exists());
+    for args in [
+        &["sessions", "unknown-subcommand"][..],
+        &["call", "fixture_echo", "null", "extra"][..],
+    ] {
+        let output = cli_with_daemon(dir.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("orcli <command>"));
+        assert!(!call.exists());
+    }
+}
+
 /// A text the engine commits without streaming it, after one it streamed, is written too,
 /// and the streamed one is not written twice. Each message starts a paragraph (09/12/2026:
 /// they were written end to end).
@@ -1117,15 +1822,22 @@ fn a_pipe_closed_early_ends_orcli_quietly() {
 #[test]
 fn an_argument_that_is_not_utf8_is_refused_without_a_panic() {
     use std::os::unix::ffi::OsStrExt;
-    let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
-        .arg(std::ffi::OsStr::from_bytes(b"r\xffx"))
-        .env("ORCLI_LANG", "en")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(!said.contains("panicked"), "{said}");
-    assert!(said.contains("is not valid UTF-8"), "{said}");
-    assert_eq!(output.status.code(), Some(2));
+    for (lang, args, expected) in [
+        ("en", &[][..], "is not valid UTF-8"),
+        ("fr", &[][..], "n’est pas de l’UTF-8 valide"),
+        ("en", &["--lang", "fr"][..], "n’est pas de l’UTF-8 valide"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .arg(std::ffi::OsStr::from_bytes(b"r\xffx"))
+            .args(args)
+            .env("ORCLI_LANG", lang)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!said.contains("panicked"), "{said}");
+        assert!(said.contains(expected), "{said}");
+        assert_eq!(output.status.code(), Some(2));
+    }
 }
 
 /// `mcp add`: what follows `--` is the server's command, even words that are orcli's

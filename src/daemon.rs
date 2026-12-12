@@ -855,6 +855,7 @@ fn check_program_flag<T>(
     // killed with it.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let deadline = Instant::now() + limit;
     let mut child = command
         .spawn()
         .map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
@@ -874,40 +875,80 @@ fn check_program_flag<T>(
             Instant::now(),
         ));
     });
-    let deadline = Instant::now() + limit;
-    // Its end, seen before the deadline: the deadline is looked at first, never overshot.
-    let status = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break None;
+    let mut status = None;
+    let mut output = None;
+    let outcome = loop {
+        if crate::interrupt::caught() {
+            break Err(tr!(
+                "package check interrupted",
+                "vérification du paquet interrompue"
+            )
+            .to_owned());
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => std::thread::sleep(left.min(Duration::from_millis(20))),
-            Err(_) => break None,
+        if status.is_none() && Instant::now() < deadline {
+            match observe_exit(&mut child) {
+                Ok(exit) if Instant::now() < deadline => status = exit,
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => break Err(trf!("{shown}: {error}", "{shown} : {error}")),
+            }
         }
-    };
-    // And the end of its output, which came before the deadline too.
-    let out = status
-        .and_then(|_| {
-            read.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .ok()
-        })
-        .filter(|(_, at)| *at <= deadline)
-        .map(|(out, _)| out);
-    let outcome = match (status, &out) {
-        (Some(status), Some(Some(out))) if status.success() => {
-            let text = String::from_utf8_lossy(out);
-            check(FlagAnswer::Output(text.trim()))
+        if output.is_none() {
+            match read.try_recv() {
+                Ok((out, at)) if at <= deadline => output = Some(out),
+                Ok(_) => break check(FlagAnswer::Timeout),
+                Err(mpsc::TryRecvError::Disconnected) => break check(FlagAnswer::Failed),
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
         }
-        (Some(_), Some(_)) => check(FlagAnswer::Failed),
-        _ => check(FlagAnswer::Timeout),
+        if let (Some(success), Some(out)) = (status, &output) {
+            break match (success, out) {
+                (true, Some(out)) => {
+                    let text = String::from_utf8_lossy(out);
+                    check(FlagAnswer::Output(text.trim()))
+                }
+                _ => check(FlagAnswer::Failed),
+            };
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break check(FlagAnswer::Timeout);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
     };
     // Nothing remains from a refused candidate, including its helper processes on Unix.
     if outcome.is_err() {
         kill_group(&mut child);
+    } else {
+        let _ = child.wait();
     }
     outcome
+}
+
+/// Observe the leader without reaping it: the process-group ID is reserved until the
+/// caller has decided whether it needs to kill the group.
+#[cfg(unix)]
+fn observe_exit(child: &mut Child) -> std::io::Result<Option<bool>> {
+    // SAFETY: waitid initializes info when a child changes state. For WNOHANG keep
+    // si_pid at zero if no state is available, including on systems that leave it alone.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let result = libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        if result == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info.si_pid() != 0).then(|| info.si_code == libc::CLD_EXITED && info.si_status() == 0))
+    }
+}
+
+#[cfg(not(unix))]
+fn observe_exit(child: &mut Child) -> std::io::Result<Option<bool>> {
+    child.try_wait().map(|exit| exit.map(|exit| exit.success()))
 }
 
 /// The most a candidate check may print: a number or an identity and its line end.
@@ -918,17 +959,18 @@ const FLAG_OUTPUT: usize = 64;
 fn kill_group(child: &mut Child) {
     #[cfg(unix)]
     {
-        // `kill(2)` with a negative pid signals the whole group, from the C library std
-        // already links (no crate, no `kill` command whose syntax differs between systems).
-        extern "C" {
-            fn kill(pid: i32, signal: i32) -> i32;
+        // Verify we still own the unreaped leader before signaling the group.
+        loop {
+            match observe_exit(child) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
         }
-        const SIGKILL: i32 = 9;
         if let Ok(group) = i32::try_from(child.id()) {
-            // SAFETY: a plain system call on a group this process created; its result
-            // (ESRCH once the group is gone) needs no handling.
+            // SAFETY: this is the group we created, whose leader we have yet to reap.
             unsafe {
-                kill(-group, SIGKILL);
+                libc::kill(-group, libc::SIGKILL);
             }
         }
     }
@@ -1514,25 +1556,68 @@ pub(crate) mod tests {
         );
     }
 
-    /// Whether `pid` is gone, or a zombie (state `Z` in `/proc/<pid>/stat`; `ps` where
-    /// there is no `/proc`, as on macOS).
     #[cfg(unix)]
-    fn dead_or_zombie(pid: &str) -> bool {
-        if Path::new("/proc/self/stat").exists() {
-            return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                // The state follows the command name, which ends at the last `)`.
-                Ok(stat) => stat
-                    .rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
-                Err(_) => true,
-            };
+    #[derive(Debug, PartialEq, Eq)]
+    enum ProcessState {
+        Running,
+        Zombie,
+        Gone,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_state(pid: &str) -> std::io::Result<ProcessState> {
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ProcessState::Gone)
+            }
+            result => result?,
+        };
+        // The state follows the command name, which ends at the last `)`.
+        let state = stat
+            .rsplit_once(')')
+            .map(|(_, rest)| rest.trim_start())
+            .unwrap_or_default();
+        match state.as_bytes().first() {
+            Some(b'Z') => Ok(ProcessState::Zombie),
+            Some(code) if code.is_ascii_alphabetic() => Ok(ProcessState::Running),
+            _ => Err(std::io::Error::other(format!(
+                "no state in /proc/{pid}/stat"
+            ))),
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_state(pid: &str) -> std::io::Result<ProcessState> {
+        let number = pid.parse::<i32>().map_err(std::io::Error::other)?;
         let state = Command::new("ps")
             .args(["-o", "stat=", "-p", pid])
-            .output()
-            .unwrap();
-        let state = String::from_utf8_lossy(&state.stdout);
-        state.trim().is_empty() || state.trim_start().starts_with('Z')
+            .output()?;
+        if state.status.success() {
+            match String::from_utf8_lossy(&state.stdout)
+                .trim_start()
+                .as_bytes()
+                .first()
+            {
+                Some(b'Z') => return Ok(ProcessState::Zombie),
+                Some(code) if code.is_ascii_alphabetic() => return Ok(ProcessState::Running),
+                _ => (),
+            }
+        }
+        // SAFETY: signal 0 does not deliver a signal. It independently checks whether
+        // an empty or failing ps means the process is gone or could not be inspected.
+        if unsafe { libc::kill(number, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return Ok(ProcessState::Gone);
+        }
+        Err(std::io::Error::other(format!(
+            "ps could not read state of {pid}: {state:?}"
+        )))
+    }
+
+    #[cfg(unix)]
+    fn dead_or_zombie(pid: &str) -> bool {
+        process_state(pid).unwrap() != ProcessState::Running
     }
 
     #[cfg(unix)]
@@ -1606,6 +1691,24 @@ pub(crate) mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(
             error.contains("il n’a pas répondu à --rpc-protocol en 0.5 s"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_that_closes_its_output_early_must_still_exit_before_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let protocol = orcharness_rpc::PROTOCOL_VERSION;
+        let late = script(
+            dir.path(),
+            &format!("echo {protocol}\nexec >&-\nexec sleep 2\n"),
+        );
+        let started = Instant::now();
+        let error = check_fake(&late, Duration::from_millis(100)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            error.contains("il n’a pas répondu à --rpc-protocol en 0.1 s"),
             "{error}"
         );
     }

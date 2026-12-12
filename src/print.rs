@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-/// The longest a turn may run before orcli stops it.
+/// The default time a turn may run before orcli stops it.
 const TURN_LIMIT: Duration = Duration::from_secs(3600);
 
 /// How often the wait for the daemon looks whether Ctrl+C came.
@@ -45,11 +45,29 @@ pub struct Request<'a> {
     pub placement: Option<String>,
     pub workers: bool,
     pub ephemeral: bool,
+    pub archived: bool,
+    pub fork: bool,
+    pub timeout: Option<Duration>,
+    pub limits: Limits,
+    pub extra_directories: Vec<String>,
     pub format: Format,
     pub resume: Option<Resume>,
     pub output: Option<PathBuf>,
     pub output_schema: Option<Value>,
+    pub images: Vec<Value>,
     pub review_scope: Option<&'a review::Scope>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Limits {
+    pub max_cost: Option<f64>,
+    pub max_steps: Option<u32>,
+}
+
+impl Limits {
+    pub fn active(self) -> bool {
+        self.max_cost.is_some() || self.max_steps.is_some()
+    }
 }
 
 pub enum Resume {
@@ -101,14 +119,24 @@ fn turn(
     is_interrupted: impl Fn() -> bool,
 ) -> Result<u8, String> {
     let call = |method: &str, params: Value| daemon.call(method, params);
-    let retention_status = if request.ephemeral {
+    if request.fork && bash {
+        return Err(fork_unavailable());
+    }
+    let retention_status = if request.ephemeral || request.archived {
         let status = call("harness_status", Value::Null)?;
         let retention: SessionRetentionCapabilities =
             serde::Deserialize::deserialize(&status).unwrap_or_default();
-        if retention.ephemeral_session_protocol != Some(1) {
+        if request.ephemeral && retention.ephemeral_session_protocol != Some(1) {
             return Err(tr!(
                 "this harness does not support --ephemeral (requires ephemeralSessionProtocol: 1)",
                 "ce harness ne prend pas en charge --ephemeral (ephemeralSessionProtocol: 1 requis)"
+            )
+            .to_owned());
+        }
+        if request.archived && (bash || status["sessionMetadataProtocol"].as_u64() != Some(1)) {
+            return Err(tr!(
+                "--archived requires a Kernel harness with sessionMetadataProtocol: 1",
+                "--archived exige un harness Kernel avec sessionMetadataProtocol: 1"
             )
             .to_owned());
         }
@@ -123,13 +151,21 @@ fn turn(
         "attachments": [],
         "permissionMode": request.mode,
     });
+    if !request.images.is_empty() {
+        params["images"] = json!(request.images);
+    }
     let structured = request.output_schema.is_some();
     let system = if request.resume.is_none() {
         config::project_system(&request.folder)?
     } else {
         None
     };
-    if request.workers || system.is_some() || structured {
+    if request.workers
+        || system.is_some()
+        || structured
+        || request.limits.active()
+        || !request.extra_directories.is_empty()
+    {
         let status = match retention_status {
             Some(status) => status,
             None => call("harness_status", Value::Null)?,
@@ -144,6 +180,41 @@ fn turn(
             }
             params["outputSchema"] = schema;
         }
+        if !request.extra_directories.is_empty() {
+            if bash || !supports(&status, "extraDirectoriesProtocol") {
+                let error = tr!(
+                    "--add-dir requires a Kernel harness with extraDirectoriesProtocol: 1",
+                    "--add-dir exige un harness Kernel avec extraDirectoriesProtocol: 1"
+                );
+                return report_capability_error(
+                    request.format,
+                    request.engine.as_deref(),
+                    structured,
+                    error,
+                );
+            }
+            params["extraDirectories"] = json!(request.extra_directories);
+        }
+        if request.limits.active() {
+            if bash || !supports(&status, "turnLimitsProtocol") {
+                let error = tr!(
+                    "--max-cost and --max-steps require a Kernel harness with turnLimitsProtocol: 1",
+                    "--max-cost et --max-steps exigent un harness Kernel avec turnLimitsProtocol: 1"
+                );
+                return report_capability_error(
+                    request.format,
+                    request.engine.as_deref(),
+                    structured,
+                    error,
+                );
+            }
+            if let Some(cost) = request.limits.max_cost {
+                params["maxCostUsd"] = json!(cost);
+            }
+            if let Some(steps) = request.limits.max_steps {
+                params["maxSteps"] = json!(steps);
+            }
+        }
         if let Some(system) = system {
             config::ProjectSystem::require_support(&status)?;
             system.put(&mut params);
@@ -155,9 +226,9 @@ fn turn(
             params["workers"] = json!(true);
         }
     }
-    let (method, task, engine) = match &request.resume {
+    let (method, mut task, engine) = match &request.resume {
         Some(resume) => {
-            let past = past_session(&call, resume, &request.folder)?;
+            let past = past_session(&call, resume, Some(&request.folder))?;
             // Older journals name only the instance, which may have a different id.
             let engine = if past.engine_named {
                 past.engine
@@ -249,7 +320,6 @@ fn turn(
     {
         params["effort"] = json!(effort);
     }
-    params["taskId"] = json!(task);
     params["engine"] = json!(engine);
     if is_interrupted() {
         let error = stopped();
@@ -260,8 +330,35 @@ fn turn(
         }
         return Ok(INTERRUPTED);
     }
+    if request.fork {
+        task = fork_task(daemon, &task)?;
+    }
+    params["taskId"] = json!(task);
     let started = Instant::now();
-    daemon.call(method, params)?;
+    let admission = daemon.call(method, params);
+    if let Err(error) = admission {
+        if request.format == Format::Text || request.review_scope.is_some() {
+            return Err(error);
+        }
+        let answer = Outcome {
+            text: String::new(),
+            error: Some(error.clone()),
+            denied: Vec::new(),
+        };
+        write_result(
+            request.format,
+            None,
+            Some(&task),
+            Some(&engine),
+            started.elapsed(),
+            &answer,
+            Details {
+                structured,
+                ..Details::default()
+            },
+        );
+        return Err(error);
+    }
 
     let mut outcome = Outcome {
         text: String::new(),
@@ -278,6 +375,7 @@ fn turn(
     let mut stdout = std::io::stdout();
     let mut tools = ToolEvents::default();
     let mut interrupted = false;
+    let limit = request.timeout.unwrap_or(TURN_LIMIT);
     // Whether the daemon takes a note with a refusal, asked at the first card.
     let mut notes = None;
     loop {
@@ -287,7 +385,14 @@ fn turn(
             interrupted = true;
             break;
         }
-        let event = match rx.recv_timeout(TICK) {
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = daemon.call("harness_stop", json!({ "taskId": task }));
+            outcome.error =
+                Some(tr!("the turn took too long", "le tour a pris trop de temps").to_owned());
+            break;
+        }
+        let event = match rx.recv_timeout(TICK.min(remaining)) {
             Ok(Incoming::Event(event)) => event,
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 outcome.error = Some(daemon.ssh_lost().unwrap_or_else(|| {
@@ -299,13 +404,7 @@ fn turn(
                 }));
                 break;
             }
-            Err(RecvTimeoutError::Timeout) if started.elapsed() < TURN_LIMIT => continue,
-            Err(RecvTimeoutError::Timeout) => {
-                let _ = daemon.call("harness_stop", json!({ "taskId": task }));
-                outcome.error =
-                    Some(tr!("the turn took too long", "le tour a pris trop de temps").to_owned());
-                break;
-            }
+            Err(RecvTimeoutError::Timeout) => continue,
         };
         // A card of this task or of one of its workers: no one is here to allow it. The
         // daemon sends every client every card: another window's is not refused here.
@@ -361,6 +460,9 @@ fn turn(
         // for the harness to give up on an answer.
         if event["type"] == "question" {
             let question = &event["question"];
+            if !card_of(&task, question) {
+                continue;
+            }
             let skipped = json!({ "questionId": question["id"], "answers": {} });
             if let Err(error) = daemon.call("harness_answer_question", skipped) {
                 outcome.error = Some(error);
@@ -530,6 +632,19 @@ fn turn(
         details
     } else {
         close(daemon, rx, &task);
+        if request.archived {
+            if let Err(error) = crate::sessions::set_archived(daemon, &task, true) {
+                let error = trf!(
+                    "could not archive session {task}: {error}",
+                    "impossible d’archiver la session {task} : {error}"
+                );
+                if outcome.error.is_some() {
+                    eprintln!("{error}");
+                } else {
+                    outcome.error = Some(error);
+                }
+            }
+        }
         worktree(&call, &task)
     };
     let saved = request
@@ -559,42 +674,31 @@ fn turn(
             .to_owned()
         });
     }
+    if let Some(error) = &outcome.error {
+        eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
+    }
     if request.format != Format::Text {
-        let mut answer = json!({
-            "result": if structured { structured_reply.unwrap_or(Value::Null) } else { json!(outcome.text) },
-            "isError": outcome.error.is_some(),
-            "error": outcome.error,
-            "taskId": task,
-            "engine": engine,
-            "model": model,
-            "durationMs": took.as_millis() as u64,
-            "costUsd": spent.usd,
-            "contextTokens": spent.tokens,
-            "usage": usage,
-            "toolCalls": spent.tools,
-            "permissionDenials": outcome.denied,
-            "worktree": worktree,
-        });
-        if request.format == Format::JsonStream {
-            answer["type"] = json!("result");
-        }
-        if let Some(scope) = request.review_scope {
-            answer["scope"] = json!(scope);
-            answer["status"] = json!(if outcome.error.is_some() {
-                "failed"
-            } else {
-                "completed"
-            });
-        }
-        crate::say(answer);
+        write_result(
+            request.format,
+            request.review_scope,
+            Some(&task),
+            Some(&engine),
+            took,
+            &outcome,
+            Details {
+                structured,
+                structured_reply,
+                model,
+                spent,
+                usage,
+                worktree,
+            },
+        );
     } else {
         if let Some(reply) = structured_reply {
             crate::say(reply);
         } else if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
             crate::say("");
-        }
-        if let Some(error) = &outcome.error {
-            eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
         }
         if let Some(worktree) = &worktree {
             eprintln!("{}", in_worktree(worktree));
@@ -609,6 +713,91 @@ fn turn(
         (false, None) if !outcome.denied.is_empty() => 1,
         (false, None) => 0,
     })
+}
+
+#[derive(Default)]
+struct Details {
+    structured: bool,
+    structured_reply: Option<Value>,
+    model: Option<String>,
+    spent: Activity,
+    usage: Value,
+    worktree: Option<Value>,
+}
+
+fn write_result(
+    format: Format,
+    scope: Option<&review::Scope>,
+    task: Option<&str>,
+    engine: Option<&str>,
+    took: Duration,
+    outcome: &Outcome,
+    details: Details,
+) {
+    let mut answer = json!({
+        "result": if details.structured {
+            details.structured_reply.unwrap_or(Value::Null)
+        } else {
+            json!(outcome.text)
+        },
+        "isError": outcome.error.is_some(),
+        "error": outcome.error,
+        "taskId": task,
+        "engine": engine,
+        "model": details.model,
+        "durationMs": took.as_millis() as u64,
+        "costUsd": details.spent.usd,
+        "contextTokens": details.spent.tokens,
+        "usage": details.usage,
+        "toolCalls": details.spent.tools,
+        "permissionDenials": outcome.denied,
+        "worktree": details.worktree,
+    });
+    if format == Format::JsonStream {
+        answer["type"] = json!("result");
+    }
+    if let Some(scope) = scope {
+        answer["scope"] = json!(scope);
+        answer["status"] = json!(if outcome.error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        });
+    }
+    crate::say(answer);
+}
+
+fn supports(status: &Value, capability: &str) -> bool {
+    status[capability]
+        .as_u64()
+        .is_some_and(|version| version >= 1)
+}
+
+fn report_capability_error(
+    format: Format,
+    engine: Option<&str>,
+    structured: bool,
+    error: &str,
+) -> Result<u8, String> {
+    if format != Format::Text {
+        write_result(
+            format,
+            None,
+            None,
+            engine,
+            Duration::ZERO,
+            &Outcome {
+                text: String::new(),
+                error: Some(error.to_owned()),
+                denied: Vec::new(),
+            },
+            Details {
+                structured,
+                ..Details::default()
+            },
+        );
+    }
+    Err(error.to_owned())
 }
 
 /// Whether the daemon takes a note with a refusal (`denialNoteProtocol`, harness 0.2.11):
@@ -831,10 +1020,60 @@ impl ToolEvents {
 
 /// An exact id can be looked up directly. For the last session, creation and turn
 /// events share the same journal order. Read pages until one belongs to this folder.
+pub(crate) fn fork_unavailable() -> String {
+    tr!(
+        "--fork requires the Kernel harness",
+        "--fork exige le harness Kernel"
+    )
+    .to_owned()
+}
+
+pub(crate) fn fork_resume(
+    daemon: &Daemon,
+    resume: &Resume,
+    folder: Option<&Path>,
+) -> Result<String, String> {
+    let past = past_session(
+        &|method, params| daemon.call(method, params),
+        resume,
+        folder,
+    )?;
+    fork_task(daemon, &past.id)
+}
+
+fn fork_task(daemon: &Daemon, source: &str) -> Result<String, String> {
+    let checkpoints = daemon.call(
+        "harness_journal",
+        json!({
+            "taskId": source, "limit": 1,
+            "kinds": ["checkpoint.created", "checkpoint.restored", "task.rebased"]
+        }),
+    )?;
+    let points = sessions::fork_points(&checkpoints);
+    let point = points.first().ok_or_else(|| {
+        trf!(
+            "session {source} has no checkpoint to fork",
+            "la session {source} n’a aucun checkpoint à bifurquer"
+        )
+    })?;
+    let id = crate::tui::new_task_id();
+    let created = daemon.call(
+        "harness_fork_task",
+        json!({ "taskId": source, "checkpoint": point.checkpoint, "forkId": id }),
+    )?;
+    if created["taskId"] != id {
+        return Err(trf!(
+            "the harness did not confirm fork {id} of session {source}",
+            "le harness n’a pas confirmé la bifurcation {id} de la session {source}"
+        ));
+    }
+    Ok(id)
+}
+
 fn past_session(
     call: &dyn Fn(&str, Value) -> Result<Value, String>,
     resume: &Resume,
-    folder: &Path,
+    folder: Option<&Path>,
 ) -> Result<Past, String> {
     let with_current_engine = |mut past: Past| {
         let changes = call(
@@ -884,8 +1123,16 @@ fn past_session(
                 _ => continue,
             };
             if let Some(past) = past.filter(|past| {
-                past.coordinator.is_none() && sessions::same_folder(&past.repo, folder)
+                past.coordinator.is_none()
+                    && folder.is_none_or(|folder| sessions::same_folder(&past.repo, folder))
             }) {
+                let archive = call(
+                    "harness_journal",
+                    json!({ "limit": 1, "taskId": past.id, "kind": "task.archive_set" }),
+                )?;
+                if archive[0]["payload"]["archived"] == true {
+                    continue;
+                }
                 return with_current_engine(past);
             }
         }
@@ -897,10 +1144,14 @@ fn past_session(
             .to_owned()
         })?);
     }
-    Err(tr!(
-        "no session to resume in this folder",
-        "aucune session à reprendre dans ce dossier"
-    )
+    Err(if folder.is_some() {
+        tr!(
+            "no session to resume in this folder",
+            "aucune session à reprendre dans ce dossier"
+        )
+    } else {
+        tr!("no session to resume", "aucune session à reprendre")
+    }
     .to_owned())
 }
 
@@ -1077,6 +1328,12 @@ done
             placement: None,
             workers: false,
             ephemeral: false,
+            archived: false,
+            fork: false,
+            images: Vec::new(),
+            timeout: None,
+            limits: Limits::default(),
+            extra_directories: Vec::new(),
             format: Format::Text,
             resume: None,
             output: Some(answer.clone()),
@@ -1147,6 +1404,12 @@ done
                 placement: None,
                 workers: false,
                 ephemeral: false,
+                archived: false,
+                fork: false,
+                images: Vec::new(),
+                timeout: None,
+                limits: Limits::default(),
+                extra_directories: Vec::new(),
                 format: Format::Text,
                 resume,
                 output: None,
@@ -1275,6 +1538,12 @@ done
                     placement: Some("worktree".to_owned()),
                     workers: false,
                     ephemeral,
+                    archived: false,
+                    fork: false,
+                    images: Vec::new(),
+                    timeout: None,
+                    limits: Limits::default(),
+                    extra_directories: Vec::new(),
                     format: Format::Json,
                     resume: None,
                     output: Some(dir.join("answer.txt")),
@@ -1371,6 +1640,9 @@ done
         };
         let call = |method: &str, params: Value| {
             assert_eq!(method, "harness_journal");
+            if params["kind"] == "task.archive_set" {
+                return Ok(json!([]));
+            }
             if params["kind"] == "task.engine_changed" {
                 return Ok(if params["taskId"] == "old" {
                     json!([{ "kind": "task.engine_changed", "payload": { "to": "grok" } }])
@@ -1393,19 +1665,19 @@ done
                 _ => panic!("unexpected parameters: {params}"),
             })
         };
-        let last = past_session(&call, &Resume::Last, here).unwrap();
+        let last = past_session(&call, &Resume::Last, Some(here)).unwrap();
         assert_eq!(last.id, "old");
         assert_eq!(last.engine, "grok");
         assert_eq!(last.instance, None);
         assert_eq!(last.account, None);
-        let switched = past_session(&call, &Resume::Id("old".into()), here).unwrap();
+        let switched = past_session(&call, &Resume::Id("old".into()), Some(here)).unwrap();
         assert_eq!(switched, last);
-        let named = past_session(&call, &Resume::Id("new".into()), here).unwrap();
+        let named = past_session(&call, &Resume::Id("new".into()), Some(here)).unwrap();
         assert_eq!(named.id, "new");
         assert_eq!(named.engine, "claude");
         assert_eq!(named.instance.as_deref(), Some("claude-cli"));
         assert_eq!(named.account.as_deref(), Some("default"));
-        let error = past_session(&call, &Resume::Id("unknown".into()), here).unwrap_err();
+        let error = past_session(&call, &Resume::Id("unknown".into()), Some(here)).unwrap_err();
         assert_eq!(error, "aucune session unknown dans le journal");
     }
 

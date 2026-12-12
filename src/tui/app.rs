@@ -2,6 +2,7 @@
 //! the answer to a call. Calls to the daemon run on their own thread and answer with a
 //! message, so the screen never waits for the harness.
 use super::activity::{self, Activity};
+use super::attachment;
 use super::catalog::{self, Catalog};
 use super::chrome::{self, Alert};
 use super::dialog::{
@@ -17,7 +18,6 @@ use super::paste::{self, Image};
 use super::prompts;
 use super::reader::{self, Reader};
 use super::sessions::{self, Past, Resume};
-use super::shrink;
 use super::status::{self, StatusRead, StatusReport};
 use super::theme::{self, Family};
 use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Target, Transcript};
@@ -109,14 +109,6 @@ Write concise, repository-specific guidance for a coding agent: the project layo
 important boundaries, verified setup, lint and test commands (including running a single
 test where supported), and conventions that are hard to infer from the code. Fold in
 applicable rules from existing project guidance and avoid generic advice. Edit only AGENTS.md.";
-
-/// The images one message may join, and the size of each, as the harness takes them
-/// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `orcharness-kernel-core`: 5 MB in base64).
-const MAX_IMAGES: usize = 10;
-const MAX_IMAGE_BYTES: usize = 3_750_000;
-/// The longest side of an image the harness takes (`MAX_USER_IMAGE_EDGE` of
-/// `orcharness-kernel-core`), in pixels: a larger one is scaled down before it is sent.
-const MAX_IMAGE_EDGE: u32 = 3000;
 
 /// What a turn that has shown nothing yet is waiting for, read from the task's journal:
 /// a first turn spends seconds before the model is even asked.
@@ -5154,10 +5146,7 @@ impl App {
         self.editor.insert_str(&text);
     }
 
-    /// The images the message still names, as the harness takes them in `images`: `data:`
-    /// URLs, at most `MAX_IMAGES` of at most `MAX_IMAGE_BYTES` each, one larger than
-    /// `MAX_IMAGE_EDGE` or `MAX_IMAGE_BYTES` scaled down first. The harness checks the rest
-    /// (format, pixels) and says what it refuses.
+    /// The images the message still names, as data URLs for the harness.
     fn images(message: &Outgoing) -> Result<Vec<Value>, String> {
         let text = &message.text;
         let mut images = Vec::new();
@@ -5167,51 +5156,12 @@ impl App {
                 continue;
             }
             let (bytes, path) = match image {
-                Image::Path(path) => {
-                    let bytes = std::fs::read(path).map_err(|e| {
-                        let path = path.display();
-                        trf!(
-                            "image #{number} unreadable ({path}): {e}",
-                            "image #{number} illisible ({path}) : {e}"
-                        )
-                    })?;
-                    (bytes, Some(path.as_path()))
-                }
+                Image::Path(path) => (attachment::read(path, number)?, Some(path.as_path())),
                 Image::Png(bytes) => (bytes.to_vec(), None),
             };
-            let (bytes, shrunk) = shrink::fit(bytes, MAX_IMAGE_EDGE, MAX_IMAGE_BYTES);
-            if bytes.len() > MAX_IMAGE_BYTES {
-                let megabytes = |bytes: usize| format!("{:.2}", bytes as f64 / 1_000_000.0);
-                let (size, limit) = (megabytes(bytes.len()), megabytes(MAX_IMAGE_BYTES));
-                let (taille, plafond) = (size.replace('.', ","), limit.replace('.', ","));
-                return Err(trf!(
-                    "image #{number} is {size} MB: the harness takes {limit} MB at most",
-                    "l’image #{number} fait {taille} Mo : le harness en prend {plafond} Mo au plus"
-                ));
-            }
-            let media = shrunk
-                .or_else(|| path.and_then(paste::image_type))
-                .unwrap_or("image/png");
-            let extension = match shrunk {
-                Some(media) => media.trim_start_matches("image/").replace("jpeg", "jpg"),
-                None => path
-                    .and_then(std::path::Path::extension)
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or("png")
-                    .to_ascii_lowercase(),
-            };
-            images.push(json!({
-                "name": format!("image-{number}.{extension}"),
-                "content": format!("data:{media};base64,{}", paste::base64(&bytes)),
-            }));
+            images.push(attachment::encode(bytes, path, number)?);
         }
-        if images.len() > MAX_IMAGES {
-            let count = images.len();
-            return Err(trf!(
-                "{count} images in one message: the harness takes {MAX_IMAGES} at most",
-                "{count} images dans un message : le harness en prend {MAX_IMAGES} au plus"
-            ));
-        }
+        attachment::count(images.len())?;
         Ok(images)
     }
 
@@ -16596,8 +16546,8 @@ mod tests {
         );
         let small = dir.path().join("small.png");
         std::fs::write(&small, b"png").unwrap();
-        app.images = vec![Image::Path(small); MAX_IMAGES + 1];
-        let text: String = (1..=MAX_IMAGES + 1)
+        app.images = vec![Image::Path(small); attachment::MAX_IMAGES + 1];
+        let text: String = (1..=attachment::MAX_IMAGES + 1)
             .map(|n| format!("[Image #{n}] "))
             .collect();
         let error = i18n::with(Lang::En, || app.message(&outgoing(&app, &text))).unwrap_err();

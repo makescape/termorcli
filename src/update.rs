@@ -196,14 +196,22 @@ fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
 }
 
 /// The build of a newer compatible harness than the active one, read without downloading it.
-pub(crate) fn newer(home: &Path, source: &str, target: &str) -> Result<Option<String>, String> {
+pub(crate) fn newer(
+    home: &Path,
+    source: &str,
+    target: &str,
+    work: &Path,
+) -> Result<Option<String>, String> {
     let root = home.join("harness");
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let work = Staging(root.join(format!(".check.{}", std::process::id())));
-    std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
-    let build = choose(source, target, &work.0)?.manifest.version;
+    let build = choose(source, target, work)?.manifest.version;
     let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
-    Ok((current.trim() != build).then_some(build))
+    Ok((current.trim() != build && !older_build(&build, current.trim())).then_some(build))
+}
+
+fn older_build(candidate: &str, current: &str) -> bool {
+    let version =
+        |build: &str| stable(&format!("v{}", build.split('+').next().unwrap_or_default()));
+    matches!((version(candidate), version(current)), (Some(next), Some(old)) if next < old)
 }
 
 /// [`update`] from the release list at `source`, for the packages of `target`.
@@ -224,6 +232,13 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
     let build = manifest.version.clone();
     package_name(&build)?;
     let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
+    let installed = current.trim();
+    if older_build(&build, installed) {
+        return Ok(trf!(
+            "harness {installed} is newer than available release {build}",
+            "le harness {installed} est plus récent que la release disponible {build}"
+        ));
+    }
     let sums_path = work.0.join("SHA256SUMS");
     fetch(&sums_url, &sums_path)?;
     let sums = std::fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;

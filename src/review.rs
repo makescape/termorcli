@@ -18,6 +18,7 @@ pub enum Target {
     Base(String),
     Commit(String),
     Uncommitted,
+    Custom(String),
 }
 
 #[derive(Serialize)]
@@ -33,6 +34,10 @@ pub enum Scope {
         commit: String,
     },
     Uncommitted,
+    Custom {
+        #[serde(skip)]
+        instructions: String,
+    },
 }
 
 impl Scope {
@@ -52,6 +57,7 @@ impl Scope {
             Self::Uncommitted => "Uncommitted changes: staged (`git diff --cached --`), unstaged \
                 (`git diff --`) and untracked files (`git ls-files --others --exclude-standard`)."
                 .to_owned(),
+            Self::Custom { instructions } => instructions.clone(),
         }
     }
 }
@@ -150,6 +156,9 @@ fn resolve(folder: &Path, target: &Target) -> Result<(PathBuf, Scope, bool), Str
             )?;
             return Ok((root, Scope::Uncommitted, !status.stdout.is_empty()));
         }
+        Target::Custom(instructions) => Scope::Custom {
+            instructions: instructions.clone(),
+        },
     };
     Ok((root, scope, true))
 }

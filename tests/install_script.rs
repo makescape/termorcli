@@ -68,6 +68,68 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+#[test]
+fn check_package_reaps_its_candidate_on_interrupt_without_touching_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("package");
+    let daemon = package.join("daemon");
+    executable(
+        &daemon,
+        "#!/bin/sh\necho $$ > candidate.pid\nexec sleep 60\n",
+    );
+    let manifest = serde_json::json!({
+        "version": "fixture",
+        "rpcProtocol": orcharness_rpc::PROTOCOL_VERSION,
+        "launch": { "program": "daemon" }
+    });
+    std::fs::write(package.join("harness.json"), manifest.to_string()).unwrap();
+
+    let unrelated = dir.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(unrelated.join("keep"), "keep").unwrap();
+    let checks = dir.path().join("checks");
+    std::os::unix::fs::symlink(&unrelated, &checks).unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_orcli"))
+        .arg("check-package")
+        .arg(&package)
+        .current_dir(dir.path())
+        .env("ORCLI_HOME", dir.path())
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_PROFILE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid_file = dir.path().join("candidate.pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let candidate = loop {
+        let pid = read(&pid_file).trim().parse::<i32>();
+        if let Ok(pid) = pid {
+            break pid;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = cli.kill();
+            let output = cli.wait_with_output().unwrap();
+            panic!("candidate did not start: {output:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    // SAFETY: the PID is the installer fixture we spawned and have not yet waited for.
+    assert_eq!(unsafe { libc::kill(cli.id() as i32, libc::SIGINT) }, 0);
+    let output = cli.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("package check interrupted"));
+    // SAFETY: signal zero checks existence and sends no signal to the candidate.
+    assert_eq!(unsafe { libc::kill(candidate, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(std::fs::read_link(checks).unwrap(), unrelated);
+    assert_eq!(read(&unrelated.join("keep")), "keep");
+    assert_eq!(entries(&unrelated), ["keep"]);
+}
+
 /// What the harness folder holds, the staging folder included if one was left.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
