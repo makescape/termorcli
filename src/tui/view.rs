@@ -4423,6 +4423,36 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             &app.keys,
         );
     }
+    if let Some(side) = &report.side_question {
+        let (text, color) = match &side.answer {
+            Some(Ok(answer)) => (answer.as_str(), TEXT),
+            Some(Err(error)) => (*error, RED),
+            None => (
+                tr!(
+                    "Waiting for the side answer…",
+                    "En attente de la réponse à part…"
+                ),
+                MUTED,
+            ),
+        };
+        let text: String = text
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            .collect();
+        let rows = text
+            .lines()
+            .flat_map(|line| wrap(line, room.max(1)))
+            .map(|line| Line::styled(line, theme::on_canvas(color)))
+            .collect();
+        return scrollable_report(
+            frame,
+            area,
+            tr!("Side question", "Question à part"),
+            rows,
+            report.scroll,
+            &app.keys,
+        );
+    }
     let (title, text) = match (&report.command, &report.answers) {
         (Some(command), _) => (command.kind.title(), command.lines()),
         (_, Some(answers)) => {

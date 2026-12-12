@@ -829,6 +829,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
   the valid values in the footer.
+- **Side questions**: `/btw <question>` asks about the current session while a turn is
+  running or idle. A scrollable dialog shows the answer. Closing it leaves the turn
+  and draft alone. The question and answer stay out of the conversation, its history
+  and the debug trace. The command needs `sideQuestionProtocol` from the daemon.
 - **Goal**: `/goal <objective>` (`/objectif`) sets an objective the daemon continues across
   turns. `/goal` reads the current objective and its state. `/goal pause`, `/goal resume`
   and `/goal clear` control it. The sidebar shows the current objective and state.

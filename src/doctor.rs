@@ -338,6 +338,23 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     let mut lines = vec![row("orcli", env!("CARGO_PKG_VERSION").to_owned())];
     lines.push(row("harness", said(&report["version"], text)));
     lines.extend(head.iter().map(|(label, value)| row(label, value.clone())));
+    let configuration = &report["configuration"];
+    for (key, label) in [
+        ("user", "configuration"),
+        ("project", tr!("project config", "config. projet")),
+        ("profile", tr!("profile", "profil")),
+    ] {
+        if let Some(value) = configuration[key].as_str() {
+            lines.push(row(label, value.to_owned()));
+        }
+    }
+    if let Some(settings) = configuration["settings"].as_object() {
+        for (key, path) in settings {
+            if let Some(path) = path.as_str() {
+                lines.push(indented(key, path.to_owned()));
+            }
+        }
+    }
     let status = &report["status"];
     lines.push(row("sandbox", said(status, sandbox_line)));
     // Why it confines partially, or not at all, as the harness said it.

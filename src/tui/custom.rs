@@ -167,3 +167,38 @@ pub fn words(text: &str) -> Result<Vec<String>, &'static str> {
     words.extend(word);
     Ok(words)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{self, Lang};
+
+    #[test]
+    fn expands_complete_argument_names_and_indexes() {
+        for (body, arguments, expected) in [
+            ("$1:$2:$0", "", "::"),
+            (
+                "$ARGUMENTS<$1><$2>",
+                "'one two' \"\"",
+                "'one two' \"\"<one two><>",
+            ),
+            ("$10/$1/$11", "a b c d e f g h i j", "j/a/"),
+            ("$ARGUMENTS_X $", "one", "$ARGUMENTS_X $"),
+        ] {
+            let custom = Custom {
+                body: body.into(),
+                description: String::new(),
+                project: false,
+            };
+            assert_eq!(custom.expand(arguments).unwrap(), expected, "{body}");
+        }
+        let malformed = "---\ndescription: hidden\nbody";
+        assert_eq!(prompt(malformed), (malformed, "---"));
+        for (lang, expected) in [
+            (Lang::Fr, "ferme l’argument entre guillemets"),
+            (Lang::En, "close the quoted argument"),
+        ] {
+            i18n::with(lang, || assert_eq!(words("'not closed"), Err(expected)));
+        }
+    }
+}

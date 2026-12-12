@@ -20,6 +20,7 @@ pub(super) struct JoinedImage {
     pub image: Image,
 }
 
+#[derive(Debug, PartialEq)]
 pub enum Clipboard {
     Png(Vec<u8>),
     Text(String),
@@ -37,62 +38,62 @@ fn clipboard_output(program: &str, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 pub fn clipboard() -> Option<Clipboard> {
+    clipboard_from(std::env::consts::OS, clipboard_output)
+}
+
+fn clipboard_from(
+    os: &str,
+    mut run: impl FnMut(&str, &[&str]) -> Option<Vec<u8>>,
+) -> Option<Clipboard> {
     let png = |bytes: Vec<u8>| bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes);
     let text = |bytes| String::from_utf8(bytes).ok().map(Clipboard::Text);
 
-    #[cfg(target_os = "linux")]
-    {
-        clipboard_output("wl-paste", &["--type", "image/png"])
+    match os {
+        "linux" => run("wl-paste", &["--type", "image/png"])
             .and_then(png)
             .or_else(|| {
-                clipboard_output(
+                run(
                     "xclip",
                     &["-selection", "clipboard", "-out", "-t", "image/png"],
                 )
                 .and_then(png)
             })
             .map(Clipboard::Png)
-            .or_else(|| {
-                clipboard_output("wl-paste", &["--no-newline", "--type", "text"]).and_then(text)
-            })
-            .or_else(|| {
-                clipboard_output("xclip", &["-selection", "clipboard", "-out"]).and_then(text)
-            })
-    }
+            .or_else(|| run("wl-paste", &["--no-newline", "--type", "text"]).and_then(text))
+            .or_else(|| run("xclip", &["-selection", "clipboard", "-out"]).and_then(text)),
 
-    #[cfg(target_os = "macos")]
-    {
-        // AppleScript exposes a PNG clipboard flavor as a hexadecimal data literal.
-        let apple_png = || {
-            let bytes = clipboard_output("osascript", &["-e", "the clipboard as «class PNGf»"])?;
-            let quoted = std::str::from_utf8(&bytes).ok()?.trim();
-            let hex = quoted.strip_prefix("«data PNGf")?.strip_suffix('»')?;
-            if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
-                return None;
-            }
-            (0..hex.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
-                .collect::<Option<Vec<_>>>()
+        "macos" => {
+            // AppleScript exposes a PNG clipboard flavor as a hexadecimal data literal.
+            let apple_png = |bytes: Vec<u8>| {
+                let quoted = std::str::from_utf8(&bytes).ok()?.trim();
+                let hex = quoted.strip_prefix("«data PNGf")?.strip_suffix('»')?;
+                if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+                    return None;
+                }
+                (0..hex.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(png)
+            };
+            run("pngpaste", &["-"])
                 .and_then(png)
-        };
-        clipboard_output("pngpaste", &["-"])
-            .and_then(png)
-            .or_else(apple_png)
-            .map(Clipboard::Png)
-            .or_else(|| clipboard_output("pbpaste", &[]).and_then(text))
-    }
+                .or_else(|| {
+                    run("osascript", &["-e", "the clipboard as «class PNGf»"]).and_then(apple_png)
+                })
+                .map(Clipboard::Png)
+                .or_else(|| run("pbpaste", &[]).and_then(text))
+        }
 
-    #[cfg(windows)]
-    {
-        // Windows Forms needs an STA thread. Write binary PNG directly to stdout.
-        let powershell = |script| {
-            clipboard_output(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
-            )
-        };
-        powershell(concat!(
+        "windows" => {
+            // Windows Forms needs an STA thread. Write binary PNG directly to stdout.
+            let mut powershell = |script| {
+                run(
+                    "powershell.exe",
+                    &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                )
+            };
+            powershell(concat!(
             "Add-Type -AssemblyName System.Windows.Forms; ",
             "$image = [Windows.Forms.Clipboard]::GetImage(); ",
             "if ($null -ne $image) { ",
@@ -106,6 +107,8 @@ pub fn clipboard() -> Option<Clipboard> {
             powershell("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Write((Get-Clipboard -Raw))")
                 .and_then(text)
         })
+        }
+        _ => None,
     }
 }
 
@@ -759,4 +762,41 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
     }
+}
+#[test]
+fn clipboard_probes_preserve_platform_arguments_and_fall_back_to_text() {
+    let png = b"\x89PNG\r\n\x1a\nfixture";
+    assert_eq!(
+        clipboard_from("linux", |program, args| {
+            assert_eq!((program, args), ("wl-paste", &["--type", "image/png"][..]));
+            Some(png.to_vec())
+        }),
+        Some(Clipboard::Png(png.to_vec()))
+    );
+    for (os, expected) in [
+        ("linux", vec!["wl-paste", "xclip", "wl-paste", "xclip"]),
+        ("macos", vec!["pngpaste", "osascript", "pbpaste"]),
+        ("windows", vec!["powershell.exe", "powershell.exe"]),
+    ] {
+        let mut programs = Vec::new();
+        let content = clipboard_from(os, |program, args| {
+            programs.push(program.to_owned());
+            match (program, args) {
+                ("xclip", ["-selection", "clipboard", "-out"]) | ("pbpaste", []) => {
+                    Some(b"fixture text".to_vec())
+                }
+                (
+                    "powershell.exe",
+                    ["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                ) if script.contains("Get-Clipboard") => Some(b"fixture text".to_vec()),
+                ("osascript", ["-e", "the clipboard as «class PNGf»"]) => {
+                    Some(b"not PNG".to_vec())
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(programs, expected);
+        assert_eq!(content, Some(Clipboard::Text("fixture text".into())));
+    }
+    assert_eq!(clipboard_from("linux", |_, _| None), None);
 }

@@ -360,14 +360,24 @@ pub struct Report {
     pub status: Option<StatusReport>,
     pub command: Option<CommandReport>,
     pub card: Option<String>,
+    pub side_question: Option<SideQuestion>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideQuestion {
+    pub id: u64,
+    pub answer: Option<Result<String, &'static str>>,
 }
 
 impl Report {
     /// The report is /status itself, not a command's answer nor a card's details.
     pub fn shows_status(&self) -> bool {
-        self.status.is_some() && self.command.is_none() && self.card.is_none()
+        self.status.is_some()
+            && self.command.is_none()
+            && self.card.is_none()
+            && self.side_question.is_none()
     }
 }
 
@@ -522,6 +532,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "goal",
             tr!("Session goal", "Objectif de la session"),
             "/goal",
+        ),
+        (
+            "btw",
+            tr!("Ask a side question", "Poser une question à part"),
+            "/btw",
         ),
         (
             "delete",
@@ -707,6 +722,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("compact", &["compact", "compacter"]),
     ("rename", &["rename", "renommer"]),
     ("goal", &["goal", "objectif"]),
+    ("btw", &["btw"]),
     ("delete", &["delete", "supprimer"]),
     ("place", &["place", "lieu"]),
     ("diff", &["diff"]),
@@ -832,11 +848,15 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
         "effort" => tr!("[effort]", "[effort]"),
         "lang" => tr!("[language]", "[langue]"),
         "rename" => tr!("[title]", "[titre]"),
+        "btw" => tr!("<question>", "<question>"),
         "goal" => tr!(
             "[objective|pause|resume|clear]",
             "[objectif|pause|reprendre|effacer]"
         ),
-        "export" => tr!("[path] [--json] [--force]", "[chemin] [--json] [--force]"),
+        "export" => tr!(
+            "[path] [--json|--html] [--force]",
+            "[chemin] [--json|--html] [--force]"
+        ),
         _ => return None,
     })
 }
@@ -847,7 +867,7 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
 pub fn palette_section(id: &str) -> &'static str {
     match id {
         "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "goal" | "delete"
-        | "diff" => {
+        | "diff" | "btw" => {
             tr!("Session", "Session")
         }
         "engine" | "model" | "effort" | "speed" | "plan" | "place" => {
@@ -1039,11 +1059,11 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "delete",
-                "diff", "engine", "model", "effort", "speed", "plan", "place", "skills", "agents",
-                "workers", "init", "review", "apply", "details", "sidebar", "find", "copy",
-                "export", "login", "logout", "lang", "theme", "density", "doctor", "status",
-                "update", "mcp", "mcps", "rules", "ps", "editor", "help", "quit"
+                "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "btw",
+                "delete", "diff", "engine", "model", "effort", "speed", "plan", "place", "skills",
+                "agents", "workers", "init", "review", "apply", "details", "sidebar", "find",
+                "copy", "export", "login", "logout", "lang", "theme", "density", "doctor",
+                "status", "update", "mcp", "mcps", "rules", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

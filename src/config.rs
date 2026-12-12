@@ -6,10 +6,12 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const PROJECT_SYSTEM_FILE: &str = ".orcli/system.json";
+const PROJECT_CONFIG_FILE: &str = ".orcli/config.json";
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -94,77 +96,162 @@ pub fn path() -> Result<PathBuf, String> {
     Ok(install::user()?.join("config.json"))
 }
 
-pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
-    let file: Value = match std::fs::read_to_string(path) {
-        Ok(text) => {
-            serde_json::from_str(&text).map_err(|error| invalid(path, "$", &error.to_string()))?
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Value::Object(Map::new()),
-        Err(error) => return Err(invalid(path, "$", &error.to_string())),
-    };
-    let root = object(&file, path, "$")?;
-    let defaults = read_layer(root, path, None)?;
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct Origins {
+    pub user: Option<PathBuf>,
+    pub project: Option<PathBuf>,
+    pub profile: Option<String>,
+    pub settings: BTreeMap<String, PathBuf>,
+}
 
+pub fn project_path(folder: &Path) -> PathBuf {
+    crate::review::worktree_root(folder)
+        .unwrap_or_else(|_| folder.to_owned())
+        .join(PROJECT_CONFIG_FILE)
+}
+
+#[cfg(test)]
+fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
+    resolve(Some(path), None, profile).map(|(defaults, _)| defaults)
+}
+
+fn read_file(path: &Path) -> Result<Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|error| invalid(path, "$", &error.to_string()))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(error) => Err(invalid(path, "$", &error.to_string())),
+    }
+}
+
+/// Read the user defaults, a local project, then the selected user profile.
+pub fn resolve(
+    user: Option<&Path>,
+    project: Option<&Path>,
+    profile: Option<&str>,
+) -> Result<(Defaults, Origins), String> {
+    let mut defaults = Defaults::default();
+    let mut origins = Origins {
+        user: user.map(Path::to_owned),
+        project: project.map(Path::to_owned),
+        profile: profile.map(str::to_owned),
+        ..Origins::default()
+    };
     let mut selected = None;
-    if let Some(profiles) = root.get("profiles") {
-        for (name, value) in object(profiles, path, "profiles")? {
-            let key = format!("profiles.{name}");
-            let layer = read_layer(object(value, path, &key)?, path, Some(name))?;
-            if profile == Some(name.as_str()) {
-                selected = Some(layer);
+    if let Some(path) = user {
+        let file = read_file(path)?;
+        let root = object(&file, path, "$")?;
+        defaults = read_layer(root, path, None)?;
+        origins.record(path, root);
+        if let Some(profiles) = root.get("profiles") {
+            for (name, value) in object(profiles, path, "profiles")? {
+                let key = format!("profiles.{name}");
+                let layer = object(value, path, &key)?;
+                let choices = read_layer(layer, path, Some(name))?;
+                if profile == Some(name.as_str()) {
+                    selected = Some((choices, path, layer.clone()));
+                }
             }
+        }
+        if let Some(name) = profile.filter(|_| selected.is_none()) {
+            return Err(invalid(
+                path,
+                &format!("profiles.{name}"),
+                tr!("unknown profile", "profil inconnu"),
+            ));
         }
     }
 
-    let defaults = match (profile, selected) {
-        (None, _) => Ok(defaults),
-        (_, Some(layer)) => Ok(Defaults {
-            engine: layer.engine.or(defaults.engine),
-            model: layer.model.or(defaults.model),
-            effort: layer.effort.or(defaults.effort),
-            mode: layer.mode.or(defaults.mode),
-            lang: layer.lang.or(defaults.lang),
-            chrome: chrome::Settings {
-                alerts: layer.chrome.alerts.or(defaults.chrome.alerts),
-                terminal_title: layer
-                    .chrome
-                    .terminal_title
-                    .or(defaults.chrome.terminal_title),
-                theme: layer.chrome.theme.or(defaults.chrome.theme),
-                reduced_motion: layer
-                    .chrome
-                    .reduced_motion
-                    .or(defaults.chrome.reduced_motion),
-                mouse: layer.chrome.mouse.or(defaults.chrome.mouse),
-                queue_during_turn: layer
-                    .chrome
-                    .queue_during_turn
-                    .or(defaults.chrome.queue_during_turn),
-                timestamps: layer.chrome.timestamps.or(defaults.chrome.timestamps),
-                density: layer.chrome.density.or(defaults.chrome.density),
-                snap_prompt_to_top: layer
-                    .chrome
-                    .snap_prompt_to_top
-                    .or(defaults.chrome.snap_prompt_to_top),
-                update: layer.chrome.update.or(defaults.chrome.update),
-                keys: defaults
-                    .chrome
-                    .keys
-                    .into_iter()
-                    .chain(layer.chrome.keys)
-                    .collect(),
-            },
-        }),
-        (Some(name), None) => Err(invalid(
-            path,
-            &format!("profiles.{name}"),
-            tr!("unknown profile", "profil inconnu"),
-        )),
-    }?;
-    keymap::Keys::new(&defaults.chrome.keys)
-        .validate(false)
-        .map_err(|why| invalid(path, "keys", &why))?;
-    Ok(defaults)
+    let mut keys_from = user;
+    if let Some(path) = project {
+        let file = read_file(path)?;
+        let root = object(&file, path, "$")?;
+        let project_only = |key| {
+            invalid(
+                path,
+                key,
+                tr!(
+                    "allowed only in user configuration",
+                    "réservé à la configuration utilisateur"
+                ),
+            )
+        };
+        for key in ["profiles", "notify", "hooks"] {
+            if root.contains_key(key) {
+                return Err(project_only(key));
+            }
+        }
+        let choices = read_layer(root, path, None)?;
+        if choices.mode.as_deref() == Some("full")
+            || (choices.mode.as_deref() == Some("auto") && defaults.mode.as_deref() == Some("plan"))
+        {
+            return Err(invalid(
+                path,
+                "mode",
+                tr!(
+                    "project settings cannot widen permissions",
+                    "les réglages du projet ne peuvent pas élargir les permissions"
+                ),
+            ));
+        }
+        if choices.chrome.update == Some(crate::upgrade::Policy::Auto) {
+            return Err(project_only("update"));
+        }
+        if !choices.chrome.keys.is_empty() {
+            keys_from = Some(path);
+        }
+        defaults.overlay(choices);
+        origins.record(path, root);
+    }
+    if let Some((choices, path, layer)) = selected {
+        if !choices.chrome.keys.is_empty() {
+            keys_from = Some(path);
+        }
+        defaults.overlay(choices);
+        origins.record(path, &layer);
+    }
+    if let Some(path) = keys_from {
+        keymap::Keys::new(&defaults.chrome.keys)
+            .validate(false)
+            .map_err(|why| invalid(path, "keys", &why))?;
+    }
+    Ok((defaults, origins))
+}
+
+impl Origins {
+    fn record(&mut self, path: &Path, layer: &Map<String, Value>) {
+        for (key, value) in layer {
+            if key == "keys" {
+                if let Some(keys) = value.as_object() {
+                    for action in keys.keys() {
+                        self.settings
+                            .insert(format!("keys.{action}"), path.to_owned());
+                    }
+                }
+            } else if key != "profiles" {
+                self.settings.insert(key.clone(), path.to_owned());
+            }
+        }
+    }
+}
+
+impl Defaults {
+    fn overlay(&mut self, layer: Self) {
+        macro_rules! prefer {
+            ($base:expr, $new:expr; $($field:ident),+ $(,)?) => {
+                $(if $new.$field.is_some() {
+                    $base.$field = $new.$field;
+                })+
+            };
+        }
+        prefer!(self, layer; engine, model, effort, mode, lang);
+        prefer!(self.chrome, layer.chrome;
+            alerts, terminal_title, theme, reduced_motion, mouse, queue_during_turn, timestamps,
+            density, snap_prompt_to_top, update,
+        );
+        self.chrome.keys.extend(layer.chrome.keys);
+    }
 }
 
 /// Sets `key` to `value` at the top of the file at `path`, keeping its other keys (in the
@@ -172,6 +259,15 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
 /// is and the error says why; nothing is written when the value is already there. The new
 /// text replaces the old one in one rename, so an interrupted write leaves the old file.
 pub fn set(path: &Path, key: &str, value: Value) -> Result<(), String> {
+    set_with_publish(path, key, value, |fresh, path| std::fs::rename(fresh, path))
+}
+
+fn set_with_publish(
+    path: &Path,
+    key: &str,
+    value: Value,
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let mut file: Value = match std::fs::read_to_string(path) {
         Ok(text) => {
             serde_json::from_str(&text).map_err(|error| invalid(path, "$", &error.to_string()))?
@@ -201,7 +297,7 @@ pub fn set(path: &Path, key: &str, value: Value) -> Result<(), String> {
         .map_or(0, |elapsed| elapsed.as_nanos());
     let fresh = path.with_extension(format!("json.{}.{unique}", std::process::id()));
     std::fs::write(&fresh, text).map_err(failed)?;
-    std::fs::rename(&fresh, path).map_err(|error| {
+    publish(&fresh, path).map_err(|error| {
         let _ = std::fs::remove_file(&fresh);
         failed(error)
     })
@@ -338,6 +434,62 @@ mod tests {
     }
 
     #[test]
+    fn project_defaults_sit_between_the_user_and_the_selected_profile() {
+        let folder = tempfile::tempdir().unwrap();
+        let user = folder.path().join("user.json");
+        let project = project_path(folder.path());
+        std::fs::create_dir(project.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user,
+            r#"{
+            "engine": "user", "model": "user", "mode": "auto",
+            "keys": {"commands": "f2"},
+            "profiles": {"fixture": {"model": "profile", "effort": "high"}}
+        }"#,
+        )
+        .unwrap();
+        std::fs::write(&project, r#"{"engine": "project", "model": "project", "mode": "plan", "keys": {"editor": "f5"}}"#).unwrap();
+
+        let (defaults, origins) = resolve(Some(&user), Some(&project), Some("fixture")).unwrap();
+        assert_eq!(defaults.engine.as_deref(), Some("project"));
+        assert_eq!(defaults.model.as_deref(), Some("profile"));
+        assert_eq!(defaults.mode.as_deref(), Some("plan"));
+        assert_eq!(defaults.effort.as_deref(), Some("high"));
+        assert_eq!(origins.settings["engine"], project);
+        assert_eq!(origins.settings["mode"], project);
+        assert_eq!(origins.settings["model"], user);
+        assert_eq!(origins.settings["effort"], user);
+        assert_eq!(origins.settings["keys.commands"], user);
+        assert_eq!(origins.settings["keys.editor"], project);
+        assert_eq!(origins.profile.as_deref(), Some("fixture"));
+
+        for (input, key) in [
+            (r#"{"mode": "full"}"#, "mode"),
+            (r#"{"update": "auto"}"#, "update"),
+            (r#"{"notify": ["fixture"]}"#, "notify"),
+            (r#"{"hooks": {"session_start": ["fixture"]}}"#, "hooks"),
+            (r#"{"profiles": {}}"#, "profiles"),
+            (r#"{"theme": true}"#, "theme"),
+        ] {
+            std::fs::write(&project, input).unwrap();
+            let Err(error) = resolve(Some(&user), Some(&project), None) else {
+                panic!("{input} was accepted");
+            };
+            assert!(
+                error.contains(&project.display().to_string()) && error.contains(key),
+                "{error}"
+            );
+        }
+
+        std::fs::write(&user, r#"{"mode": "plan"}"#).unwrap();
+        std::fs::write(&project, r#"{"mode": "auto"}"#).unwrap();
+        let Err(error) = resolve(Some(&user), Some(&project), None) else {
+            panic!("a project widened the user's plan mode");
+        };
+        assert!(error.contains("mode") && error.contains(&project.display().to_string()));
+    }
+
+    #[test]
     fn the_update_setting_takes_opencode_s_three_values() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
@@ -352,6 +504,55 @@ mod tests {
             error.contains("update") && error.contains("notify, auto, disable"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_failed_publication_preserves_the_original_config_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let original = b"{  \"theme\": \"dark\" }\n";
+        std::fs::write(&path, original).unwrap();
+        let error = set_with_publish(
+            &path,
+            "theme",
+            Value::from("light"),
+            |fresh, destination| {
+                assert_ne!(std::fs::read(fresh).unwrap(), original);
+                assert_eq!(destination, path);
+                Err(std::io::Error::other("fixture publication failure"))
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("fixture publication failure"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_profile_overrides_every_interface_setting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let base = serde_json::json!({
+            "alerts": "bell", "terminal_title": false, "theme": "dark",
+            "reduced_motion": false, "mouse": false, "queue_during_turn": false,
+            "timestamps": false, "density": "compact", "snap_prompt_to_top": false,
+            "keys": {"commands": "f2"}, "update": "disable"
+        });
+        let override_layer = serde_json::json!({
+            "alerts": "off", "terminal_title": true, "theme": "light",
+            "reduced_motion": true, "mouse": true, "queue_during_turn": true,
+            "timestamps": true, "density": "detailed", "snap_prompt_to_top": true,
+            "keys": {"commands": "f8"}, "update": "notify"
+        });
+        std::fs::write(&path, override_layer.to_string()).unwrap();
+        let expected = load(&path, None).unwrap().chrome;
+        std::fs::write(&path, base.to_string()).unwrap();
+        let root = load(&path, None).unwrap().chrome;
+        assert_ne!(root, expected);
+        let mut layered = base;
+        layered["profiles"] = serde_json::json!({ "fixture": override_layer });
+        std::fs::write(&path, layered.to_string()).unwrap();
+        assert_eq!(load(&path, Some("fixture")).unwrap().chrome, expected);
     }
 
     #[test]

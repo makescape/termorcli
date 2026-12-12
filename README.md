@@ -367,6 +367,13 @@ To select another revision, update the digest and open a fresh session (in the
 terminal, use `/new`). Resuming a saved session uses the revision in its journal.
 If the file is absent, session creation uses the regular harness defaults.
 
+### Export a session to HTML
+
+`/export --html [path]` writes a standalone HTML file you can open in a browser. The
+default filename is the session ID followed by `.html`. Pass `--force` to replace an
+existing file. The export includes the conversation and tool titles, which can contain
+private text or paths. The file stays local and orcli provides no hosted sharing.
+
 ### Defaults and profiles
 
 The optional `config.json` lives in [`~/.orcli`](#layout-on-a-machine). Without it, a session
@@ -384,11 +391,24 @@ opens in mode `auto`. Help and
 ```
 
 The file and each profile can set `engine`, `model`, `effort`, `mode` and `lang`.
-Select a profile with `--profile <name>` or `ORCLI_PROFILE`. For each setting, an
-explicit option takes precedence, followed by the chosen profile, the file defaults,
-the saved engine, model or effort, and the built-in default. `ORCLI_LANG` sets the
-fallback language when neither the options nor the file supply one. A resumed session
-keeps its engine and account. Invalid settings and unknown profiles report the file and key.
+Select a profile with `--profile <name>` or `ORCLI_PROFILE`. A project can set its
+defaults in `.orcli/config.json` at the Git worktree root, or in the current folder
+outside Git. Settings follow this priority, from highest to lowest.
+
+1. An explicit command-line option.
+2. The selected profile in the user file.
+3. The local project file.
+4. The user file defaults.
+5. The saved engine, model or effort.
+6. The built-in default.
+
+Use `orcli doctor` (or `orcli doctor --json`) to see the file that supplied each
+effective setting. Invalid settings and unknown profiles report the file and key.
+A project can restrict its mode to `plan`. Choosing broader access requires a
+user setting or an explicit command-line option. Profiles and automatic updates
+are configured by the user. Local project defaults apply to local sessions.
+`ORCLI_LANG` sets the fallback language when the options and files supply none.
+A resumed session keeps its engine and account.
 
 ### Updates
 

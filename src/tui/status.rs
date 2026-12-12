@@ -1212,3 +1212,84 @@ mod tests {
         });
     }
 }
+#[test]
+fn calendar_days_cover_leap_day_and_the_turn_of_the_year() {
+    for (unix_days, expected) in [
+        (19_781, (2024, 2, 28)),
+        (19_782, (2024, 2, 29)),
+        (19_783, (2024, 3, 1)),
+        (20_088, (2024, 12, 31)),
+        (20_089, (2025, 1, 1)),
+    ] {
+        assert_eq!(civil(unix_days), expected);
+    }
+}
+
+#[test]
+fn usage_includes_the_start_of_the_period_and_excludes_its_end() {
+    let until = 20_089 * DAY_MS;
+    let bucket = |slot, input| {
+        serde_json::json!({
+            "slotStartMs": slot, "provider": "fixture", "input": input, "output": 1,
+            "cacheRead": 2, "cacheWrite": 1, "cacheWriteLong": 0
+        })
+    };
+    let usage = serde_json::json!({"untilMs": until, "buckets": [
+        bucket(until - DAY_MS - 1, 100),
+        bucket(until - DAY_MS, 10),
+        bucket(until - 1, 20),
+        bucket(until, 100)
+    ]});
+    let rows = used(&usage, 1, None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].input, rows[0].output, rows[0].usd), (36, 2, None));
+}
+
+#[test]
+fn a_gap_breaks_the_longest_and_current_streaks_at_the_right_day() {
+    let until = 20_089 * DAY_MS;
+    let buckets = [7, 6, 5, 3, 2].map(|days| {
+        serde_json::json!({
+            "slotStartMs": until - days * DAY_MS, "input": 1
+        })
+    });
+    let usage = serde_json::json!({"untilMs": until, "buckets": buckets});
+    let report = StatusReport {
+        usage,
+        ..StatusReport::default()
+    };
+    for (lang, longest, current, three, two) in [
+        (
+            crate::i18n::Lang::En,
+            "Longest streak",
+            "Current streak",
+            "3 days",
+            "2 days",
+        ),
+        (
+            crate::i18n::Lang::Fr,
+            "Plus longue série",
+            "Série en cours",
+            "3 jours",
+            "2 jours",
+        ),
+    ] {
+        crate::i18n::with(lang, || {
+            let lines: Vec<String> = report
+                .stats_tab()
+                .iter()
+                .map(|line| line.to_string())
+                .collect();
+            assert!(lines
+                .iter()
+                .any(|line| line.starts_with(longest) && line.ends_with(three)));
+            assert!(lines
+                .iter()
+                .any(|line| line.starts_with(current) && line.ends_with(two)));
+        });
+    }
+    assert_eq!(
+        [0, 3, 6, 9, 12].map(|tokens| shade(tokens, 12)),
+        ["░░", "░░", "▒▒", "▓▓", "██"]
+    );
+}

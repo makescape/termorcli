@@ -45,7 +45,7 @@ impl History {
         let Some(path) = path else {
             return Self::default();
         };
-        let bytes = std::fs::read(&path).unwrap_or_default();
+        let bytes = read_private(&path).unwrap_or_default();
         if bytes.len() as u64 > TRIM_BYTES {
             let _ = with_lock(&path.with_extension("jsonl.lock"), || trim(&path));
         }
@@ -125,9 +125,7 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(std::io::Error::other("history.jsonl is a link"));
-    }
+    refuse_symlink(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
     #[cfg(unix)]
@@ -140,6 +138,18 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     }
     #[cfg(not(unix))]
     options.open(path)
+}
+
+fn refuse_symlink(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(std::io::Error::other("history.jsonl is a link"));
+    }
+    Ok(())
+}
+
+fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
+    refuse_symlink(path)?;
+    std::fs::read(path)
 }
 
 /// `line` at the end of the file, unless the file's last message is `text`; a line left
@@ -167,7 +177,7 @@ fn append(path: &Path, text: &str, line: &str) -> std::io::Result<u64> {
 /// The file cut back to its last [`KEPT`] messages, through a file of this cut's own
 /// renamed over it. Called with the lock held.
 fn trim(path: &Path) -> std::io::Result<()> {
-    let bytes = std::fs::read(path)?;
+    let bytes = read_private(path)?;
     let lines: Vec<&[u8]> = bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| {
@@ -202,6 +212,73 @@ fn trim(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_appends_store_every_unique_record_as_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let path = path.clone();
+                let barrier = &barrier;
+                let folder = dir.path();
+                scope.spawn(move || {
+                    let mut history = History::open(Some(path));
+                    barrier.wait();
+                    for message in 0..16 {
+                        history.push(&format!("{worker}:{message}"), folder);
+                    }
+                });
+            }
+        });
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let values: std::collections::BTreeSet<_> = contents
+            .lines()
+            .map(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                value["text"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        let expected = (0..4)
+            .flat_map(|worker| (0..16).map(move |message| format!("{worker}:{message}")))
+            .collect();
+        assert_eq!(values, expected);
+        assert_eq!(contents.lines().count(), 64);
+    }
+
+    #[test]
+    fn a_live_lock_times_out_and_keeps_the_existing_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let lock = path.with_extension("jsonl.lock");
+        let original = b"{\"text\":\"saved\"}\n";
+        std::fs::write(&path, original).unwrap();
+        let held = std::fs::File::create_new(&lock).unwrap();
+        let before = std::time::Instant::now();
+        let error = with_lock(&lock, || panic!("a live lock must prevent writing")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(before.elapsed() >= LOCK_WAIT && before.elapsed() < Duration::from_secs(5));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(lock.exists());
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_neither_loaded_nor_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let target = dir.path().join("target");
+        let original = b"{\"text\":\"private fixture\"}\n";
+        std::fs::write(&target, original).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut history = History::open(Some(path.clone()));
+        assert!(history.entries.is_empty());
+        history.push("new entry", dir.path());
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
 
     #[test]
     fn messages_come_back_in_a_later_session_and_a_repeat_is_kept_once() {

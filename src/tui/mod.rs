@@ -1135,6 +1135,15 @@ mod tests {
             KeyModifiers::SHIFT,
         ))));
         tab(&mut app, &["Jetons au total     57"]);
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let stats = screen(&mut app, 120, 55);
+            assert!(has(&stats, "Total tokens"), "{stats:#?}");
+            assert!(has(&stats, "Status  Config  Usage  Stats"), "{stats:#?}");
+            press(&mut app, KeyCode::Right);
+            let status = screen(&mut app, 120, 55);
+            assert!(has(&status, "desk-status"), "{status:#?}");
+            assert!(has(&status, "What fills the context"), "{status:#?}");
+        });
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -5586,6 +5595,45 @@ mod tests {
     }
 
     #[test]
+    fn help_and_dialogs_draw_inside_small_and_large_terminals() {
+        for command in [
+            "/help", "/status", "/doctor", "/engine", "/model", "/effort", "/lang", "/theme",
+            "/density", "/mcps", "/rules", "/ps", "/login", "/place",
+        ] {
+            let (tx, _) = channel();
+            let mut app = App::new(None, tx, settings());
+            app.update(engines());
+            app.models = vec![json!({"id": "test", "efforts": ["low", "high"]})];
+            app.status["projectRuleProtocol"] = json!(1);
+            if ["/rules", "/ps"].contains(&command) {
+                app.task = Some("desk-test".to_owned());
+            }
+            app.editor.set(command.into());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some(), "{command}");
+            for (columns, rows) in [(10, 4), (20, 7), (80, 24), (200, 60)] {
+                let buffer = frame(&mut app, columns, rows);
+                assert_eq!(
+                    (buffer.area.width, buffer.area.height),
+                    (columns, rows),
+                    "{command}"
+                );
+            }
+        }
+
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.editor.set("/help".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "/card_details");
+        assert!(help::rows(&app).is_empty());
+        app.status["cardPayloadProtocol"] = json!(1);
+        assert!(help::rows(&app)
+            .iter()
+            .any(|row| matches!(row, help::Row::Key { .. })));
+    }
+
+    #[test]
     fn a_modal_is_centred_with_its_title_close_button_and_sections() {
         let mut app = a_turn(("codex", "Codex"));
         app.update(Msg::Term(Event::Key(KeyEvent::new(
@@ -6139,7 +6187,7 @@ mod tests {
         println!("prepared ahead: {prepared:?}");
         type_text(
             &mut app,
-            "Écris hello.txt contenant bonjour, puis réponds « fait ».",
+            "Écris hello.txt contenant bonjour, puis réponds uniquement par ORCLI_SCREEN_READY.",
         );
         press(&mut app, KeyCode::Enter);
         if prepared.is_some() {
@@ -6150,7 +6198,15 @@ mod tests {
         let _ = rx
             .recv_timeout(Duration::from_secs(5))
             .map(|message| app.update(message));
-        println!("{}", screen(&mut app, 130, 34).join("\n"));
+        app.transcript.show_pending();
+        let rows = screen(&mut app, 130, 34);
+        assert!(
+            rows.iter()
+                .any(|row| row.trim_start().starts_with("ORCLI_SCREEN_READY")),
+            "the model's final answer is missing from the conversation: {rows:#?}"
+        );
+        assert!(rows.iter().any(|row| row.trim_start().starts_with("◆ ") || row.trim_start().starts_with("◈ ")),
+            "no tool step is visible in the conversation: {rows:#?}");
         assert_eq!(
             std::fs::read_to_string(folder.path().join("hello.txt"))
                 .unwrap()
@@ -6167,13 +6223,14 @@ mod tests {
     fn a_real_turn_undoes_and_redoes_its_files_and_conversation() {
         let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
+        let data = tempfile::tempdir_in(data).unwrap();
         let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
         // A plain folder matches the in-place placement and gets private checkpoints.
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&harness, &data, move |incoming| {
+            Daemon::start(&harness, data.path(), move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6183,7 +6240,7 @@ mod tests {
             tx,
             Settings {
                 folder: folder.path().to_owned(),
-                engine: Some(engine),
+                engine: Some(engine.clone()),
                 placement: Some("folder".into()),
                 mode: "auto".into(),
                 ..settings()
@@ -6226,8 +6283,15 @@ mod tests {
         wait(&mut app, "startup and engine sign-in", &|app| {
             subscribed.get()
                 && !app.status.is_null()
-                && (app.status["prepareProtocol"].as_u64().is_none() || prepared.get())
+                && !matches!(app.destination(&engine), Destination::Reading)
         });
+        if !live_subscription_available(&app, &engine) {
+            eprintln!("skipped: the selected engine has no signed-in test account");
+            return;
+        }
+        if app.prepared.is_some() {
+            wait(&mut app, "preparing session", &|_| prepared.get());
+        }
         assert_eq!(app.status["turnEditProtocol"], 1);
         let prompt =
             "Crée rewind.txt avec une seule ligne contenant bonjour, puis réponds « fait ».";
@@ -6307,8 +6371,24 @@ mod tests {
         steer: Option<Result<serde_json::Value, String>>,
     }
 
+    fn live_subscription_available(app: &App, engine: &str) -> bool {
+        let account_required = app
+            .engines
+            .iter()
+            .find(|row| row["id"] == engine)
+            .is_some_and(|row| row["accounts"] == true && row["api"] != true);
+        !account_required
+            || matches!(app.destination(engine), Destination::Cli(_))
+            || matches!(app.logins.get(engine).and_then(|login| login.own.as_ref()),
+                Some(Ok(own)) if own.connected)
+    }
+
     impl LiveTurn {
         fn start() -> Self {
+            Self::start_signed_in().expect("the selected engine must have a signed-in test account")
+        }
+
+        fn start_signed_in() -> Option<Self> {
             let harness = real_harness();
             let root = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
             std::fs::create_dir_all(&root).unwrap();
@@ -6355,10 +6435,16 @@ mod tests {
                     && run.app.harness_version.is_some()
                     && !run.app.status.is_null()
                     && matches!(destination, Destination::Own | Destination::Cli(_))
-                    && (!run.app.supports("prepareProtocol") || run.prepare_answered)
             });
+            if !live_subscription_available(&run.app, &engine) {
+                eprintln!("skipped: the selected engine has no signed-in test account");
+                return None;
+            }
+            if run.app.prepared.is_some() {
+                run.wait("preparing session", |run| run.prepare_answered);
+            }
             assert_eq!(run.app.settings.engine.as_deref(), Some(engine.as_str()));
-            run
+            Some(run)
         }
 
         fn next(&mut self, stage: &str, deadline: Instant) {
@@ -6741,7 +6827,9 @@ mod tests {
         let pictures = tempfile::tempdir().unwrap();
         let image = pictures.path().join("carré rouge.png");
         std::fs::write(&image, RED_PNG).unwrap();
-        let mut run = LiveTurn::start();
+        let Some(mut run) = LiveTurn::start_signed_in() else {
+            return;
+        };
         // Pasted as a Windows terminal pastes a path with a space: quoted.
         run.app
             .update(Msg::Term(Event::Paste(format!("\"{}\"", image.display()))));

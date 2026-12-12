@@ -133,6 +133,65 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reports_state_empty_errors_and_every_job_result_in_each_language() {
+        use crate::i18n::{self, Lang};
+        for (lang, empty, states) in [
+            (
+                Lang::En,
+                "no background jobs in this session",
+                [
+                    "succeeded",
+                    "failed",
+                    "timed out",
+                    "interrupted",
+                    "CPU limit",
+                    "memory limit",
+                ],
+            ),
+            (
+                Lang::Fr,
+                "aucune tâche en arrière-plan dans cette session",
+                [
+                    "réussi",
+                    "échoué",
+                    "délai dépassé",
+                    "interrompu",
+                    "limite CPU",
+                    "limite mémoire",
+                ],
+            ),
+        ] {
+            i18n::with(lang, || {
+                let mut report = CommandReport::new(1, Kind::Jobs, 1);
+                report.received(Read::Journal, Ok(json!([])));
+                assert_eq!(report.lines(), [empty]);
+                let mut report = CommandReport::new(1, Kind::Jobs, 1);
+                report.received(Read::Journal, Err("fixture journal unavailable".into()));
+                assert_eq!(report.lines(), ["fixture journal unavailable"]);
+                for (raw, translated) in [
+                    "succeeded",
+                    "failed",
+                    "timed_out",
+                    "interrupted",
+                    "cpu_limit",
+                    "memory_limit",
+                ]
+                .into_iter()
+                .zip(states)
+                {
+                    let mut report = CommandReport::new(1, Kind::Jobs, 1);
+                    report.received(
+                        Read::Journal,
+                        Ok(json!([{"seq": 1, "kind": "kernel.job_finished",
+                        "payload": {"id": "job-fixture", "status": raw}}])),
+                    );
+                    assert_eq!(report.lines(), [format!("job-fixture · {translated}")]);
+                }
+            });
+        }
+    }
+
+    #[test]
     fn jobs_join_completion_to_the_command_and_keep_the_last_available_line() {
         let mut report = CommandReport::new(1, Kind::Jobs, 1);
         report.received(Read::Journal, Ok(json!([

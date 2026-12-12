@@ -243,6 +243,17 @@ pub fn titles(path: &Path) -> io::Result<BTreeMap<String, String>> {
 }
 
 pub fn rename(path: &Path, id: &str, title: &str) -> io::Result<()> {
+    rename_with_publish(path, id, title, |pending, path| {
+        std::fs::rename(pending, path)
+    })
+}
+
+fn rename_with_publish(
+    path: &Path,
+    id: &str,
+    title: &str,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Write;
     super::history::with_lock(&path.with_extension("lock"), || {
         let mut kept = titles(path)?;
@@ -261,7 +272,7 @@ pub fn rename(path: &Path, id: &str, title: &str) -> io::Result<()> {
             file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&pending, path)
+            publish(&pending, path)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(pending);
@@ -553,6 +564,54 @@ mod tests {
         assert_eq!(first_line(&format!("{quoted}{added}")), "voir");
         assert_eq!(said("rien de joint"), "rien de joint");
     }
+    #[test]
+    fn simultaneous_title_updates_preserve_both_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("titles.json");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (id, title) in [("desk-one", "First"), ("desk-two", "Second")] {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    rename(path, id, title).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            titles(&path).unwrap(),
+            BTreeMap::from([
+                ("desk-one".into(), "First".into()),
+                ("desk-two".into(), "Second".into())
+            ])
+        );
+    }
+
+    #[test]
+    fn corrupt_titles_and_failed_publication_leave_the_existing_file_intact() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("titles.json");
+        let corrupt = b"{ \"unfinished\": ";
+        std::fs::write(&path, corrupt).unwrap();
+        assert_eq!(
+            rename(&path, "desk-one", "First").unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        let original = b"{  \"desk-one\": \"First\" }\n";
+        std::fs::write(&path, original).unwrap();
+        let error = rename_with_publish(&path, "desk-two", "Second", |pending, destination| {
+            assert_eq!(titles(pending).unwrap().len(), 2);
+            assert_eq!(destination, path);
+            Err(io::Error::other("fixture publication failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "fixture publication failure");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn sessions_come_newest_first_titled_by_their_first_message() {
         let created = json!([

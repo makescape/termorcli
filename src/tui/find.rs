@@ -94,3 +94,37 @@ pub fn pieces<'a>(
         Some((row, start, span.content.as_ref()))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_case_expansion_and_unicode_width_back_to_the_display_cells() {
+        let spans = [Span::raw("ß 中 no"), Span::raw("te\u{301}")];
+        let mut matcher = Matcher {
+            needle: "NOTE\u{301}",
+            hits: Vec::new(),
+        };
+        matcher.record("ß 中 note\u{301}", pieces(&spans, 3, 5));
+        let hits: Vec<_> = matcher.hits[0]
+            .iter()
+            .map(|cells| (cells.row, cells.columns.clone()))
+            .collect();
+        assert_eq!(hits, [(3, 10..14)]);
+    }
+
+    #[test]
+    fn a_match_spanning_lines_highlights_each_visible_piece() {
+        let mut matcher = Matcher {
+            needle: "GREEN TREE",
+            hits: Vec::new(),
+        };
+        matcher.record("A green tree", [(2, 1, "A green"), (3, 1, "tree")]);
+        let hits: Vec<_> = matcher.hits[0]
+            .iter()
+            .map(|cells| (cells.row, cells.columns.clone()))
+            .collect();
+        assert_eq!(hits, [(2, 3..8), (3, 1..5)]);
+    }
+}

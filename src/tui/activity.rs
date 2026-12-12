@@ -5,10 +5,11 @@
 use serde_json::{json, Value};
 
 /// The kinds of journal events the activity is read from.
-pub const KINDS: [&str; 4] = [
+pub const KINDS: [&str; 5] = [
     "budget.usage",
     "engine.codex.usage",
     "engine.claude.usage",
+    "engine.claude.model_ran",
     "tool.requested",
 ];
 
@@ -27,8 +28,7 @@ pub struct Activity {
     /// Tool calls the task made (`tool.requested`).
     pub tools: Option<usize>,
     /// The model that answered the last turn, as the engine itself reported it: the one
-    /// of its `modelUsage` that wrote the most. A name chosen in a list (`default`) may
-    /// run another one.
+    /// from `model_ran`, with the most output tokens in `modelUsage` as a fallback.
     pub ran: Option<String>,
 }
 
@@ -75,12 +75,21 @@ impl Activity {
             .iter()
             .filter(|event| event["kind"] == "tool.requested")
             .count();
-        let ran = claude.and_then(|claude| {
-            let models = claude["modelUsage"].as_object()?;
-            let wrote = |usage: &Value| usage["outputTokens"].as_u64().unwrap_or(0);
-            let (model, _) = models.iter().max_by_key(|(_, usage)| wrote(usage))?;
-            Some(model.clone())
-        });
+        let ran = events
+            .iter()
+            .filter(|event| event["kind"] == "engine.claude.model_ran")
+            .find_map(|event| {
+                event["payload"]["model"]
+                    .as_str()
+                    .filter(|model| !model.is_empty())
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                let models = claude?["modelUsage"].as_object()?;
+                let wrote = |usage: &Value| usage["outputTokens"].as_u64().unwrap_or(0);
+                let (model, _) = models.iter().max_by_key(|(_, usage)| wrote(usage))?;
+                Some(model.clone())
+            });
         Self {
             tokens,
             window,
@@ -211,6 +220,19 @@ mod tests {
             (None, None, None)
         );
         assert_eq!(empty.tools, Some(0));
+    }
+
+    #[test]
+    fn claude_response_identity_wins_over_auxiliary_usage_and_older_reports() {
+        let reported = Activity::read(&json!([
+            { "kind": "engine.claude.model_ran", "seq": 5, "payload": { "model": "claude-current", "source": "message" } },
+            { "kind": "engine.claude.usage", "seq": 6, "payload": {
+                "modelUsage": { "claude-auxiliary": { "outputTokens": 999 } } } },
+            { "kind": "engine.claude.model_ran", "seq": 2, "payload": { "model": "claude-earlier" } },
+            { "kind": "engine.claude.model_ran", "seq": 8, "payload": { "model": "" } }
+        ]));
+        assert_eq!(reported.ran.as_deref(), Some("claude-current"));
+        assert!(KINDS.contains(&"engine.claude.model_ran"));
     }
 
     #[test]

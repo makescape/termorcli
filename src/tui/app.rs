@@ -265,6 +265,7 @@ pub enum Call {
     /// The account's quota windows, read once a rate limit notice arrives, for the sidebar.
     Quotas(u64),
     CommandReport(u64, super::reports::Read),
+    SideQuestion(u64, String),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
     Instances(u32),
@@ -494,18 +495,8 @@ fn keep_in(path: &std::path::Path, change: impl FnOnce(&mut Value)) {
 /// The page of `url` in the user's browser. Only a web address goes to the system, as one
 /// argument and through no shell.
 pub(crate) fn open_page(url: &str) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    } else if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else {
-        Command::new("xdg-open")
-    };
-    let mut child = command
-        .arg(url)
+    use std::process::Stdio;
+    let mut child = browser_command(std::env::consts::OS, url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -515,6 +506,19 @@ pub(crate) fn open_page(url: &str) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+fn browser_command(os: &str, url: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(match os {
+        "windows" => "rundll32",
+        "macos" => "open",
+        _ => "xdg-open",
+    });
+    if os == "windows" {
+        command.arg("url.dll,FileProtocolHandler");
+    }
+    command.arg(url);
+    command
 }
 
 /// What a frame leaves for the next input and for after it: where the input's text and the
@@ -1290,6 +1294,7 @@ impl App {
             "rules" => self.supports("projectRuleProtocol"),
             "workers" => self.supports("workersProtocol"),
             "goal" => self.supports("goalProtocol"),
+            "btw" => self.supports("sideQuestionProtocol"),
             "place" => !self.bash_harness && self.ssh_host().is_none() && self.task.is_none(),
             _ => true,
         }
@@ -2103,6 +2108,8 @@ impl App {
             // before and after. Keep the same request alive until its final status.
             let mut result = if matches!(call, Call::Login(_)) {
                 daemon.call_within(method, params, Duration::from_secs(12 * 60))
+            } else if matches!(call, Call::SideQuestion(..)) {
+                daemon.call_within(method, params, Duration::from_secs(90))
             } else {
                 daemon.call(method, params)
             };
@@ -3194,6 +3201,38 @@ impl App {
         for (read, method, params) in reads {
             self.call(Call::StatusReport(report, read), method, params);
         }
+    }
+
+    fn side_question(&mut self, question: &str) {
+        if question.is_empty() {
+            return self.flash(tr!(
+                "Usage: /btw <question>",
+                "Utilisation : /btw <question>"
+            ));
+        }
+        if !self.supports("sideQuestionProtocol") {
+            return self.flash(tr!(
+                "this harness does not support side questions",
+                "ce harness ne prend pas en charge les questions à part"
+            ));
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "a side question needs an active session",
+                "une question à part nécessite une session active"
+            ));
+        };
+        self.status_reports += 1;
+        let id = self.status_reports;
+        self.dialog = Some(Dialog::Report(Report {
+            side_question: Some(dialog::SideQuestion { id, answer: None }),
+            ..Default::default()
+        }));
+        self.call(
+            Call::SideQuestion(id, task.clone()),
+            "harness_side_question",
+            json!({ "taskId": task, "question": question }),
+        );
     }
 
     fn open_command_report(&mut self, kind: super::reports::Kind) {
@@ -6743,6 +6782,45 @@ impl App {
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
+            (Call::SideQuestion(id, task), result) => {
+                if self.task.as_deref() != Some(task.as_str()) {
+                    return;
+                }
+                let Some(Dialog::Report(Report {
+                    side_question: Some(dialog),
+                    ..
+                })) = &mut self.dialog
+                else {
+                    return;
+                };
+                if dialog.id != id {
+                    return;
+                }
+                let failed = || {
+                    tr!(
+                        "Could not answer the side question.",
+                        "Impossible de répondre à la question à part."
+                    )
+                };
+                dialog.answer = Some(match result {
+                    Ok(value) => value["answer"]
+                        .as_str()
+                        .filter(|answer| !answer.trim().is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(failed),
+                    Err(error)
+                        if ["timeout", "timed out", "did not answer", "n’a pas répondu"]
+                            .iter()
+                            .any(|text| error.contains(text)) =>
+                    {
+                        Err(tr!(
+                            "The side question timed out.",
+                            "Le délai de réponse à la question à part est dépassé."
+                        ))
+                    }
+                    Err(_) => Err(failed()),
+                });
+            }
             (Call::Export(export), result) => {
                 let path = export.path.display();
                 match result {
@@ -8711,6 +8789,11 @@ impl App {
             return;
         }
         let (name, args) = dialog::slash_parts(typed);
+        if typed.starts_with('/') && dialog::command_of(name) == Some("btw") {
+            let question = args.unwrap_or_default().trim().to_owned();
+            self.editor.take();
+            return self.side_question(&question);
+        }
         if typed.starts_with('/') && dialog::command_of(name) == Some("goal") {
             let args = args.unwrap_or_default().to_owned();
             self.editor.take();
@@ -11888,6 +11971,7 @@ impl App {
             "follow" => self.follow_conversation(),
             "plan" => self.toggle_plan(),
             "goal" => self.goal_command(""),
+            "btw" => self.side_question(""),
             "skills" => self.open_skills(None),
             "agents" => self.open_agents(),
             "workers" => self.open_workers(),
@@ -17591,6 +17675,66 @@ mod tests {
     /// A turn stopped with Esc, then `/new` before the harness says the old task is idle:
     /// the new session's message goes at once instead of waiting in line forever.
     #[test]
+    fn side_question_during_a_turn_is_transient_and_ignores_a_stale_reply() {
+        let mut app = app();
+        let task = running(&mut app);
+        let before = app.transcript.items.len();
+        let support = "sideQuestionProtocol";
+        app.editor.set("/btw Which file?".to_owned());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_side_question").is_empty());
+        assert!(app.flash_text().unwrap().contains("questions à part"));
+
+        app.status[support] = json!(1);
+        type_text(&mut app, "/btw Which file?");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_side_question"),
+            [json!({"taskId": task, "question": "Which file?"})]
+        );
+        let first = app.status_reports;
+        assert!(app.editor.text().is_empty());
+        app.update(Msg::Reply(
+            Call::SideQuestion(first, task.clone()),
+            Ok(json!({"answer": "src/lib.rs"})),
+        ));
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::Report(Report {
+                side_question: Some(dialog::SideQuestion { answer: Some(Ok(answer)), .. }),
+                ..
+            })) if answer == "src/lib.rs"
+        ));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.busy);
+
+        app.editor.set("/btw What changed?".to_owned());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let current = app.status_reports;
+        app.update(Msg::Reply(
+            Call::SideQuestion(first, task.clone()),
+            Ok(json!({"answer": "stale"})),
+        ));
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::Report(Report {
+                side_question: Some(dialog::SideQuestion { answer: None, .. }),
+                ..
+            }))
+        ));
+        app.update(Msg::Reply(
+            Call::SideQuestion(current, task),
+            Err("the orcharness-kerneld daemon did not answer".to_owned()),
+        ));
+        assert!(matches!(&app.dialog, Some(Dialog::Report(Report {
+            side_question: Some(dialog::SideQuestion { answer: Some(Err(message)), .. }), ..
+        })) if message.contains("délai")));
+        assert!(app.queued.is_empty() && calls_of(&app, "harness_steer").is_empty());
+        assert_eq!(app.transcript.items.len(), before);
+        assert!(app.busy);
+    }
+
+    #[test]
     fn goal_commands_use_the_harness_and_ignore_an_earlier_state() {
         let mut app = app();
         send_text(&mut app, "/goal");
@@ -18829,6 +18973,19 @@ mod tests {
         assert!(!app.busy);
         assert!(app.run_custom("plan", ""));
         assert_eq!(app.flash_text(), Some("nom intégré réservé"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.editor.set(String::new());
+            type_text(&mut app, "/");
+            let Some(Dialog::Picker(picker)) = &app.dialog else {
+                panic!("missing slash menu");
+            };
+            let choices = &picker.choices;
+            assert_eq!(choices[choices.len() - 2].hint, "Check files · project");
+            assert_eq!(
+                choices.last().unwrap().hint,
+                "Reserved · built-in name reserved"
+            );
+        });
     }
 
     /// The answer to the latest listing of the prompts of `desk-t`.
@@ -21157,5 +21314,22 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert!(app.editor.is_empty());
+    }
+}
+#[test]
+fn browser_openers_pass_one_url_argument_without_shell_expansion() {
+    let url = "https://example.test/a?x=one&y=%22two%22";
+    for (os, app, args) in [
+        ("linux", "xdg-open", vec![url]),
+        ("macos", "open", vec![url]),
+        (
+            "windows",
+            "rundll32",
+            vec!["url.dll,FileProtocolHandler", url],
+        ),
+    ] {
+        let command = browser_command(os, url);
+        assert_eq!(command.get_program(), app);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), args);
     }
 }

@@ -453,6 +453,122 @@ fn serve(data: &Path, script: &Path) {
     });
 }
 
+#[test]
+fn terminal_modes_are_restored_after_editor_exit_and_startup_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = cli_with_daemon(dir.path());
+    let test = r#"
+import errno, fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
+
+def check(error):
+    settings = {'theme': 'dark', 'mouse': True, 'update': 'disable'}
+    if error:
+        settings['keys'] = {'commands': 'ctrl+i'}
+    with open('config.json', 'w') as config:
+        json.dump(settings, config)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+    before = termios.tcgetattr(slave)
+
+    def controlling_terminal():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+    process = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave,
+                               preexec_fn=controlling_terminal)
+    output = bytearray()
+    queries = {}
+    def drain(timeout):
+        if not select.select([master], [], [], timeout)[0]:
+            return
+        try:
+            data = os.read(master, 16384)
+        except OSError as err:
+            if err.errno == errno.EIO:
+                return
+            raise
+        output.extend(data)
+        for request, response in [
+            (b'\x1b[6n', b'\x1b[1;1R'),
+            (b'\x1b[c', b'\x1b[?1;2c'),
+            (b'\x1b]11;?\x1b\\', b'\x1b]11;rgb:0000/0000/0000\x1b\\'),
+        ]:
+            count = output.count(request)
+            if count > queries.get(request, 0) and process.poll() is None:
+                os.write(master, response)
+                queries[request] = count
+
+    def until(condition):
+        deadline = time.monotonic() + 15
+        while not condition():
+            assert time.monotonic() < deadline, bytes(output)[-3000:]
+            drain(0.10)
+
+    try:
+        if not error:
+            until(lambda: b'orcli' in output)
+            assert not termios.tcgetattr(slave)[3] & termios.ICANON
+            os.write(master, b'fixture-draft')
+            until(lambda: b'fixture-draft' in output)
+            resumed = len(output)
+            os.write(master, b'\x07')
+            until(lambda: output.count(b'\x1b[?1049h') == 2 and b'fixture-draft' in output[resumed:])
+            os.write(master, b'\x15/quit\r')
+        until(lambda: process.poll() is not None)
+        drain(0.10)
+        assert (process.returncode != 0) == error, bytes(output)[-3000:]
+        if error:
+            assert b'this terminal cannot distinguish the bindings' in output, bytes(output)[-3000:]
+        cycles = 1 if error else 2
+        for on, off in [
+            (b'\x1b[?1049h', b'\x1b[?1049l'),
+            (b'\x1b[?1000h', b'\x1b[?1000l'),
+            (b'\x1b[?2004h', b'\x1b[?2004l'),
+            (b'\x1b[6 q', b'\x1b[0 q'),
+        ]:
+            assert output.count(on) >= cycles and output.count(off) >= cycles, (on, off, bytes(output)[-3000:])
+        assert b'\x1b[?25h' in output
+        assert termios.tcgetattr(slave) == before
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        os.close(slave)
+        os.close(master)
+
+check(False)
+check(True)
+"#;
+    let mut python = Command::new("python3");
+    python
+        .current_dir(dir.path())
+        .env("EDITOR", "true")
+        .env("TERM", "xterm-256color")
+        .env_remove("VISUAL")
+        .env_remove("TMUX")
+        .args(["-c", test])
+        .arg(cli.get_program())
+        .args(cli.get_args());
+    for (name, value) in cli.get_envs() {
+        match value {
+            Some(value) => {
+                python.env(name, value);
+            }
+            None => {
+                python.env_remove(name);
+            }
+        }
+    }
+    let output = python
+        .output()
+        .expect("Python 3 is required for the Unix terminal test");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn print_cli(dir: &Path) -> Command {
     let mut cli = cli_with_daemon(dir);
     cli.arg("-p");
@@ -851,6 +967,7 @@ fn a_turn_works_in_the_folder_unless_a_worktree_is_asked() {
 
 #[test]
 fn configuration_errors_name_the_path_and_key_shown_by_help_and_doctor() {
+    use serde_json::{json, Value};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     for (file, profile, expected) in [
@@ -900,6 +1017,20 @@ fn configuration_errors_name_the_path_and_key_shown_by_help_and_doctor() {
     assert!(doctor.status.success(), "{:?}", doctor.stderr);
     assert!(String::from_utf8_lossy(&doctor.stdout)
         .contains(&format!("configuration  {}", path.display())));
+    let project = dir.path().join(".orcli/config.json");
+    std::fs::create_dir(project.parent().unwrap()).unwrap();
+    std::fs::write(&project, r#"{"engine": "test", "mode": "plan"}"#).unwrap();
+    let doctor = cli_with_daemon(dir.path())
+        .current_dir(dir.path())
+        .args(["doctor", "--json", "--engine", "fixture"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success(), "{:?}", doctor.stderr);
+    let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let settings = &doctor["configuration"]["settings"];
+    assert_eq!(settings["mode"], json!(project));
+    assert_eq!(settings["lang"], json!(path));
+    assert!(settings.get("engine").is_none());
     let offline_doctor = cli_with_daemon(dir.path())
         .args(["doctor", "--harness"])
         .arg(dir.path().join("missing"))

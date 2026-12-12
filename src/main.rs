@@ -218,6 +218,7 @@ struct Options {
     workers: bool,
     lang: Option<i18n::Lang>,
     chrome: tui::chrome::Settings,
+    config_origins: config::Origins,
     yolo: bool,
     last: bool,
     resume_id: Option<String>,
@@ -960,18 +961,13 @@ fn doctor(options: &Options) -> Result<(), String> {
     let mut report =
         doctor::collect(&|method, params| daemon.call_within(method, params, DOCTOR_CALL_LIMIT));
     report["terminal"] = doctor::terminal(keyboard_enhancement());
+    report["configuration"] = serde_json::json!(&options.config_origins);
     if options.json {
         say(report);
         return Ok(());
     }
     if let Some(path) = trace::path() {
         head.push(("trace".to_owned(), path.display().to_string()));
-    }
-    if let Ok(path) = config::path() {
-        head.push((
-            tr!("configuration", "configuration").to_owned(),
-            path.display().to_string(),
-        ));
     }
     for line in doctor::render(&report, &head) {
         say(line);
@@ -1412,18 +1408,31 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let defaults = early_value(&args, "--profile").and_then(|profile| {
-        let profile = profile
+    let defaults = (|| {
+        let profile = early_value(&args, "--profile")?
             .map(str::to_owned)
             .or_else(|| std::env::var("ORCLI_PROFILE").ok());
-        match config::path() {
-            Ok(path) => config::load(&path, profile.as_deref()),
-            Err(error) if profile.is_some() => Err(error),
-            Err(_) => Ok(config::Defaults::default()),
-        }
-    });
-    let defaults = match defaults {
-        Ok(defaults) => defaults,
+        let user = match config::path() {
+            Ok(path) => Some(path),
+            Err(error) if profile.is_some() => return Err(error),
+            Err(_) => None,
+        };
+        let project = if early_value(&args, "--ssh")?.is_none() {
+            let folder = std::env::current_dir()
+                .ok()
+                .map(|directory| {
+                    early_value(&args, "--cd")
+                        .map(|asked| asked.map_or(directory.clone(), |path| directory.join(path)))
+                })
+                .transpose()?;
+            folder.as_deref().map(config::project_path)
+        } else {
+            None
+        };
+        config::resolve(user.as_deref(), project.as_deref(), profile.as_deref())
+    })();
+    let (defaults, mut config_origins) = match defaults {
+        Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
             return ExitCode::from(2);
@@ -1454,6 +1463,18 @@ fn main() -> ExitCode {
             )));
         }
     }
+    for (key, explicit) in [
+        ("engine", options.engine.is_some()),
+        ("model", options.model.is_some()),
+        ("effort", options.effort.is_some()),
+        ("mode", options.mode.is_some() || options.yolo),
+        ("lang", lang.is_some()),
+    ] {
+        if explicit {
+            config_origins.settings.remove(key);
+        }
+    }
+    options.config_origins = config_origins;
     options.engine = options.engine.or(defaults.engine);
     options.model = options.model.or(defaults.model);
     options.effort = options.effort.or(defaults.effort);

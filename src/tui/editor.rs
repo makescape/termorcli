@@ -683,10 +683,15 @@ fn editor_command(editor: &OsStr, path: &Path) -> Command {
         let mut command = Command::new("cmd.exe");
         command
             .args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{editor} \"%ORCLI_EDITOR_FILE%\"\""))
+            .raw_arg(windows_editor_line(&editor))
             .env("ORCLI_EDITOR_FILE", path);
         command
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_editor_line(editor: &str) -> String {
+    format!("\"{editor} \"%ORCLI_EDITOR_FILE%\"\"")
 }
 
 #[cfg(test)]
@@ -838,6 +843,27 @@ mod tests {
         assert!(!editor.vertical(4, false));
         assert!(editor.vertical(4, true));
         assert_eq!(editor.layout(4).1, (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_editor_receives_a_draft_path_with_spaces_and_quotes_as_one_argument() {
+        let draft = Path::new("/fixture/work space/it's a draft.txt");
+        let editor = OsStr::new("sh -c 'printf %s \"$1\"' sh");
+        let output = editor_command(editor, draft).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            draft.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_windows_editor_uses_a_quoted_environment_argument() {
+        assert_eq!(
+            windows_editor_line(r#""C:\Editor Program\editor.exe" --wait"#),
+            r#"""C:\Editor Program\editor.exe" --wait "%ORCLI_EDITOR_FILE%"""#
+        );
     }
 
     #[cfg(unix)]
