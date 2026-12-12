@@ -20,6 +20,7 @@ pub enum Action {
     Cancel,
     Submit,
     Complete,
+    ReopenMention,
     Force,
     Newline,
     Clipboard,
@@ -45,6 +46,7 @@ pub enum Action {
     PageUp,
     PageDown,
     SessionSort,
+    SessionTree,
     SessionPreview,
     SessionRename,
     SessionFolders,
@@ -144,7 +146,7 @@ impl Action {
 
     fn scope(self) -> Scope {
         match self {
-            SessionSort | SessionPreview | SessionRename | SessionFolders
+            SessionSort | SessionTree | SessionPreview | SessionRename | SessionFolders
             | SessionArchiveFilter | SessionArchiveToggle | SessionDelete => Scope::Session,
             ModelFavorite => Scope::Model,
             QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
@@ -239,9 +241,11 @@ bindings! {
     "backspace" => Backspace, ["backspace"], "Delete the preceding character", "Effacer le caractère précédent";
     "delete" => Delete, ["delete"], "Delete the next character", "Effacer le caractère suivant";
     "complete" => Complete, ["tab"], "Complete a name / move to the next option", "Compléter un nom / passer à l’option suivante";
+    "reopen_mention" => ReopenMention, ["ctrl+space"], "Reopen the list of an @ or $ word", "Rouvrir la liste d’un mot en @ ou $";
     "file_range" => FileRange, ["#", "shift+#"], "Append a line range to the selected file", "Ajouter des lignes au fichier sélectionné";
     "shell_mode" => ShellMode, ["!", "shift+!"], "Enter shell mode on an empty draft", "Passer en mode shell sur une saisie vide";
     "session_sort" => SessionSort, ["ctrl+s"], "Change session sort order", "Changer le tri des sessions";
+    "session_tree" => SessionTree, ["ctrl+f"], "Toggle the fork tree", "Afficher ou masquer l’arbre des bifurcations";
     "session_preview" => SessionPreview, ["ctrl+e"], "Preview the selected session", "Afficher l’aperçu de la session sélectionnée";
     "session_rename" => SessionRename, ["ctrl+r"], "Rename the selected session", "Renommer la session sélectionnée";
     "session_folders" => SessionFolders, ["tab", "shift+tab"], "Toggle the resume picker’s folders", "Alterner entre les dossiers dans la reprise";

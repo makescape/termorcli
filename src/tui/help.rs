@@ -98,6 +98,16 @@ fn entries(app: &App) -> Vec<(Category, String, String, String)> {
             )
         }),
     );
+    help.push((
+        Category::Commands,
+        "/goal".to_owned(),
+        tr!(
+            "Show or set a goal. Add pause, resume or clear to control it.",
+            "Afficher ou définir un objectif. Ajoute pause, reprendre ou effacer pour le gérer."
+        )
+        .to_owned(),
+        "(/objectif)".to_owned(),
+    ));
     help
 }
 

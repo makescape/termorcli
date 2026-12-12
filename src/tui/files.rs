@@ -4,7 +4,7 @@
 //! another file.
 use std::cmp::Reverse;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Paths listed at most, files and folders together: a larger folder is cut.
@@ -59,6 +59,30 @@ pub fn fuzzy(path: &str, filter: &str, folder: &str) -> Option<PathMatch> {
     })
 }
 
+pub fn matches_path(path: &str, filter: &str, folder: &str) -> Option<PathMatch> {
+    if external_prefix(folder).is_empty() {
+        return fuzzy(path, filter, folder);
+    }
+    let name = path.strip_prefix(folder)?;
+    let query = filter.strip_prefix(folder)?;
+    if name.ends_with('/') && name.starts_with('.') && !query.starts_with('.') {
+        return None;
+    }
+    let mut chars = name.char_indices();
+    let mut letters = Vec::new();
+    for wanted in query.chars() {
+        let (at, ch) = chars.next()?;
+        if !ch.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+        letters.push(folder.len() + at);
+    }
+    Some(PathMatch {
+        rank: (chars.any(|(_, ch)| ch != '/'), false, Reverse(0), 0),
+        letters,
+    })
+}
+
 /// Match each letter as early as possible at a word start, within the latest feasible
 /// position of that letter. The backward pass leaves enough room for every later letter.
 fn subsequence(path: &str, query: &str) -> Option<(Vec<usize>, usize)> {
@@ -106,12 +130,44 @@ pub fn paths(folder: &Path) -> Vec<String> {
 }
 
 /// A path typed outside the session's folder is completed one directory at a time.
-pub fn parent_prefix(query: &str) -> &str {
-    if query.starts_with("../") {
-        &query[..query.rfind('/').expect("a parent prefix contains a slash") + 1]
+pub fn external_prefix(query: &str) -> &str {
+    let separator = |ch| matches!(ch, '/' | '\\');
+    let prefixed = query.starts_with(separator)
+        || query
+            .strip_prefix("..")
+            .is_some_and(|tail| tail.starts_with(separator))
+        || query
+            .strip_prefix('~')
+            .is_some_and(|tail| tail.starts_with(separator));
+    // A drive letter is an absolute path only on Windows.
+    let drive = cfg!(windows)
+        && matches!(query.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+    if prefixed || drive {
+        &query[..query
+            .rfind(separator)
+            .expect("an explicit path has a slash")
+            + 1]
     } else {
         ""
     }
+}
+
+fn external_path(folder: &Path, home: Option<&Path>, path: &str) -> std::io::Result<PathBuf> {
+    let path = path.replace('\\', "/");
+    if let Some(tail) = path.strip_prefix("~/") {
+        return home
+            .map(|home| home.join(tail.trim_start_matches('/')))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "home directory unavailable")
+            });
+    }
+    Ok(folder.join(path))
+}
+
+fn resolve_external(folder: &Path, path: &str) -> std::io::Result<PathBuf> {
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(variable).filter(|home| !home.is_empty());
+    external_path(folder, home.as_deref().map(Path::new), path)
 }
 
 pub fn mention(path: &str) -> String {
@@ -125,13 +181,13 @@ pub fn mention(path: &str) -> String {
     }
 }
 
-pub fn parent_paths(folder: &Path, prefix: &str) -> std::io::Result<Vec<String>> {
+pub fn external_paths(folder: &Path, prefix: &str) -> std::io::Result<Vec<String>> {
     let mut paths = Vec::new();
-    for entry in std::fs::read_dir(folder.join(prefix))?.flatten() {
+    for entry in std::fs::read_dir(resolve_external(folder, prefix)?)?.flatten() {
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
-        if name.chars().any(char::is_control) {
+        if name.chars().any(|ch| ch.is_control() || ch == '\\') {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
@@ -151,13 +207,13 @@ pub fn parent_paths(folder: &Path, prefix: &str) -> std::io::Result<Vec<String>>
 
 /// Reads only the file the user selected. The harness is given its text, not its path to open.
 pub fn selected_text(folder: &Path, name: &str) -> Result<String, String> {
-    let path = folder.join(name);
     let unreadable = |error: std::io::Error| {
         trf!(
             "Cannot attach {name}: {error}",
             "Impossible de joindre {name} : {error}"
         )
     };
+    let path = resolve_external(folder, name).map_err(unreadable)?;
     if !path.symlink_metadata().map_err(unreadable)?.is_file() {
         return Err(trf!(
             "{name} is not a regular file",
@@ -272,6 +328,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_paths_use_both_separators_and_match_the_last_segment() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let folder = home.join("project/chapter");
+        for (typed, prefix, relative) in [
+            ("../part", "../", "project/chapter/../part"),
+            ("../../part", "../../", "project/chapter/../../part"),
+            (r"..\..\part", r"..\..\", "project/chapter/../../part"),
+            ("~/part", "~/", "part"),
+        ] {
+            assert_eq!(external_prefix(typed), prefix);
+            assert_eq!(
+                external_path(&folder, Some(home), typed).unwrap(),
+                home.join(relative)
+            );
+        }
+        assert_eq!(external_prefix("/tmp/file"), "/tmp/");
+        assert_eq!(external_prefix("src/file"), "");
+        assert_eq!(
+            matches_path("../Résumé.md", "../rÉ", "../")
+                .unwrap()
+                .letters,
+            [3, 4]
+        );
+        assert!(matches_path("../Résumé.md", "../sum", "../").is_none());
+        assert!(matches_path("../.cache/", "../", "../").is_none());
+        assert!(matches_path("../.cache/", "../.c", "../").is_some());
+        if cfg!(windows) {
+            assert_eq!(external_prefix(r"C:\project\"), r"C:\project\");
+        } else {
+            assert_eq!(
+                external_path(&folder, Some(home), "/tmp/file").unwrap(),
+                Path::new("/tmp/file")
+            );
+        }
+    }
+
+    #[test]
     fn fuzzy_paths_rank_basename_word_start_and_length_and_return_matching_bytes() {
         let parent = fuzzy("src/tui/app.rs", "tapp", "").unwrap();
         let basename = fuzzy("other/tab_app.rs", "tapp", "").unwrap();
@@ -320,14 +414,40 @@ mod tests {
             std::fs::write(dir.path().join(format!("d{at}/f")), "").unwrap();
         }
         assert_eq!(paths_within(dir.path(), 50).len(), 50);
-        let git = Command::new("git")
-            .arg("init")
-            .arg("-q")
-            .arg(dir.path())
-            .status();
-        if git.is_ok_and(|status| status.success()) {
-            assert_eq!(paths_within(dir.path(), 50).len(), 50);
+        assert!(Command::new("git")
+            .current_dir(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("Git is required for the file picker tests")
+            .success());
+        assert_eq!(paths_within(dir.path(), 50).len(), 50);
+    }
+
+    #[test]
+    fn git_listing_keeps_tracked_and_untracked_paths_and_omits_ignored_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .current_dir(directory.path())
+                .args(args)
+                .status()
+                .expect("Git is required for the file picker tests")
+                .success());
+        };
+        git(&["init", "-q"]);
+        for (name, text) in [
+            (".gitignore", "skip.bin\n"),
+            ("tracked.txt", ""),
+            ("free.txt", ""),
+            ("skip.bin", ""),
+        ] {
+            std::fs::write(directory.path().join(name), text).unwrap();
         }
+        git(&["add", "--", "tracked.txt"]);
+        assert_eq!(
+            paths(directory.path()),
+            [".gitignore", "free.txt", "tracked.txt"]
+        );
     }
 
     /// A name that is not UTF-8 is left out rather than written as another name.

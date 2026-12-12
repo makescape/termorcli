@@ -112,6 +112,7 @@ pub struct Choice {
     pub label: String,
     pub hint: String,
     pub favorite: bool,
+    pub tree_depth: usize,
 }
 
 impl Choice {
@@ -121,6 +122,7 @@ impl Choice {
             label: label.to_owned(),
             hint: hint.to_owned(),
             favorite: false,
+            tree_depth: 0,
         }
     }
 }
@@ -146,6 +148,7 @@ pub struct Picker {
     /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
     /// where that character and what follows it stay as they filter the list.
     pub inline: bool,
+    pub session_tree: bool,
 }
 
 impl Picker {
@@ -164,6 +167,7 @@ impl Picker {
             frontier: Vec::new(),
             back: None,
             inline: false,
+            session_tree: false,
         }
     }
 
@@ -177,7 +181,7 @@ impl Picker {
                 .choices
                 .iter()
                 .filter_map(|choice| {
-                    let matched = files::fuzzy(&choice.id, &self.filter, &self.file_folder)?;
+                    let matched = files::matches_path(&choice.id, &self.filter, &self.file_folder)?;
                     Some((choice, matched.rank))
                 })
                 .collect::<Vec<_>>();
@@ -201,7 +205,7 @@ impl Picker {
                         .any(|text| text.to_lowercase().contains(&wanted))
             })
             .collect();
-        if !wanted.is_empty() {
+        if !wanted.is_empty() && !self.session_tree {
             // A name typed whole first, then the names that start with what is typed, then
             // the rest (a word of a description).
             let name = |text: &str| text.trim_start_matches('/').to_lowercase();
@@ -321,7 +325,7 @@ pub enum Dialog {
     Confirm {
         title: &'static str,
         message: String,
-        picker: Picker,
+        picker: Option<Picker>,
         action: Confirmation,
     },
     Help(super::help::Help),
@@ -513,6 +517,16 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/rename",
         ),
         (
+            "goal",
+            tr!("Session goal", "Objectif de la session"),
+            "/goal",
+        ),
+        (
+            "delete",
+            tr!("Delete session", "Supprimer la session"),
+            "/delete",
+        ),
+        (
             "diff",
             tr!("Show task changes", "Voir les changements de la tâche"),
             "/diff",
@@ -676,12 +690,14 @@ pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
 const SLASH_NAMES: &[(&str, &[&str])] = &[
     // `/clear` as Claude Code, Codex and OpenCode name a fresh conversation.
     ("new", &["new", "nouveau", "clear", "effacer"]),
-    ("resume", &["resume", "reprendre"]),
+    ("resume", &["resume", "reprendre", "sessions"]),
     ("fork", &["fork", "bifurquer"]),
     ("undo", &["undo", "annuler"]),
     ("redo", &["redo", "retablir", "rétablir"]),
     ("compact", &["compact", "compacter"]),
     ("rename", &["rename", "renommer"]),
+    ("goal", &["goal", "objectif"]),
+    ("delete", &["delete", "supprimer"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
@@ -689,7 +705,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
         "logout",
         &["logout", "deconnexion", "déconnexion", "signout"],
     ),
-    ("model", &["model", "modele", "modèle"]),
+    ("model", &["model", "modele", "modèle", "models"]),
     ("effort", &["effort"]),
     ("speed", &["speed", "vitesse"]),
     ("plan", &["plan", "build", "construction"]),
@@ -717,7 +733,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("ps", &["ps", "taches", "tâches"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
-    ("quit", &["quit", "quitter"]),
+    ("quit", &["quit", "quitter", "exit"]),
 ];
 
 /// The permission modes, as `(id, name shown, what it does)`. The daemon's `full` is
@@ -805,6 +821,10 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
         "effort" => tr!("[effort]", "[effort]"),
         "lang" => tr!("[language]", "[langue]"),
         "rename" => tr!("[title]", "[titre]"),
+        "goal" => tr!(
+            "[objective|pause|resume|clear]",
+            "[objectif|pause|reprendre|effacer]"
+        ),
         "export" => tr!("[path] [--json] [--force]", "[chemin] [--json] [--force]"),
         _ => return None,
     })
@@ -815,7 +835,8 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
 /// may name, the rest, then the custom commands.
 pub fn palette_section(id: &str) -> &'static str {
     match id {
-        "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "diff" => {
+        "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "goal" | "delete"
+        | "diff" => {
             tr!("Session", "Session")
         }
         "engine" | "model" | "effort" | "speed" | "plan" => {
@@ -929,6 +950,7 @@ mod tests {
                     ("/effacer", "new"),
                     ("/resume", "resume"),
                     ("/reprendre", "resume"),
+                    ("/sessions", "resume"),
                     ("/fork", "fork"),
                     ("/bifurquer", "fork"),
                     ("/rename", "rename"),
@@ -938,12 +960,14 @@ mod tests {
                     ("/appliquer", "apply"),
                     ("/model", "model"),
                     ("/modele", "model"),
+                    ("/models", "model"),
                     ("/engine", "engine"),
                     ("/moteur", "engine"),
                     ("/help", "help"),
                     ("/aide", "help"),
                     ("/quit", "quit"),
                     ("/quitter", "quit"),
+                    ("/exit", "quit"),
                     ("/speed", "speed"),
                     ("/vitesse", "speed"),
                     ("/details", "details"),
@@ -1004,11 +1028,11 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
-                "model", "effort", "speed", "plan", "skills", "agents", "workers", "init",
-                "review", "apply", "details", "sidebar", "find", "copy", "export", "login",
-                "logout", "lang", "theme", "density", "doctor", "status", "update", "mcp", "mcps",
-                "rules", "ps", "editor", "help", "quit"
+                "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "delete",
+                "diff", "engine", "model", "effort", "speed", "plan", "skills", "agents",
+                "workers", "init", "review", "apply", "details", "sidebar", "find", "copy",
+                "export", "login", "logout", "lang", "theme", "density", "doctor", "status",
+                "update", "mcp", "mcps", "rules", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

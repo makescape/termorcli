@@ -94,8 +94,8 @@ Options
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
   --timeout <seconds>    Maximum duration of a -p turn (default: 3600) or of sessions wait
-  --max-cost <dollars>  Stop a -p turn at the specified cost (Kernel)
-  --max-steps <count>   Stop a -p turn at the specified step count (Kernel)
+  --max-cost <dollars>   Stop a -p turn at the specified cost (Kernel)
+  --max-steps <count>    Stop a -p turn at the specified step count (Kernel)
   --ephemeral            With -p, run a fresh session without keeping it for resume
   --archived             With -p, archive the session when the turn ends (Kernel)
   -i, --image <file>     Attach an image to a -p turn (repeatable, Kernel)
@@ -169,8 +169,8 @@ Options
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
   --timeout <secondes>   Durée maximale d’un tour -p (3600 par défaut) ou de sessions wait
-  --max-cost <dollars>  Arrête un tour -p au coût indiqué (Kernel)
-  --max-steps <nombre>  Arrête un tour -p au nombre d’étapes indiqué (Kernel)
+  --max-cost <dollars>   Arrête un tour -p au coût indiqué (Kernel)
+  --max-steps <nombre>   Arrête un tour -p au nombre d’étapes indiqué (Kernel)
   --ephemeral            Avec -p, lance une nouvelle session sans la conserver pour la reprise
   --archived             Avec -p, archive la session à la fin du tour (Kernel)
   -i, --image <fichier>  Joint une image à un tour -p (répétable, Kernel)

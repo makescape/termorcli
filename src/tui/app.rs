@@ -326,6 +326,7 @@ pub enum Call {
     EditedChanges(String, i64, bool, Value),
     Compact(String),
     Apply,
+    Goal(String, u32),
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
     /// `sessions_asked`-th reading: an older one answers for nobody.
@@ -542,6 +543,8 @@ pub struct Drawn {
     pub copy: Option<String>,
     /// The `[✗]` of the modal on screen: a click there closes it, as its cancel key does.
     pub close: Option<Area>,
+    /// Bounds of the visible menu or modal, including its border.
+    pub dialog: Option<Area>,
     /// The rows of the MCP panel a click selects.
     pub mcp_rows: Vec<(Area, mcp_panel::Sel)>,
 }
@@ -618,17 +621,11 @@ enum TurnEditProgress {
 const FLASH_TICKS: usize = 20;
 const UNDO_STEPS: usize = 64;
 
-#[derive(Clone, Default)]
-struct Draft {
-    editor: Editor,
-    images: Vec<Image>,
-}
-
 #[derive(Default)]
 struct HistorySearch {
     query: String,
     matched: Option<usize>,
-    original: Draft,
+    original: Editor,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -765,13 +762,12 @@ pub struct App {
     /// The position just after the space inserted by a file selection.
     picked_file: Option<(u64, usize)>,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
-    pub images: Vec<Image>,
     clipboard_read: Option<u64>,
     clipboard_serial: u64,
-    undo: VecDeque<Draft>,
-    redo: Vec<Draft>,
+    undo: VecDeque<Editor>,
+    redo: Vec<Editor>,
     typing_run: bool,
-    killed: Option<Draft>,
+    killed: Option<Editor>,
     pub external_editor: Option<std::ffi::OsString>,
     pub external_login: Option<String>,
     bash_engine_to_check: Option<String>,
@@ -808,12 +804,16 @@ pub struct App {
     history_at: Option<usize>,
     /// What was being typed when the arrows went up the history, with its images: down
     /// past the newest message brings it back. A message recalled has no image of its own.
-    draft: Option<Draft>,
+    draft: Option<Editor>,
     history_search: Option<HistorySearch>,
     /// The task of this session, from the moment its first turn is sent.
     pub task: Option<String>,
     /// The first line of the first message.
     pub title: Option<String>,
+    goal: Value,
+    goal_asked: u32,
+    goal_show: bool,
+    goal_mutating: bool,
     undo_confirmed: HashSet<String>,
     turn_edit: Option<TurnEditProgress>,
     edit_revision: Option<i64>,
@@ -965,11 +965,6 @@ pub struct App {
     build_mode: String,
     /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
     plan_turn: bool,
-    /// The `$` picker opened on a `$` typed in the input, which its choice replaces.
-    dollar_typed: bool,
-    /// The list of files was opened by an `@` typed in the message, which the path chosen
-    /// takes the place of.
-    at_typed: bool,
     /// The folder whose files are being listed: another `@` on it does not start one more.
     files_listing: Option<(PathBuf, String)>,
 }
@@ -1000,7 +995,7 @@ fn turn_edit_wait() -> &'static str {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outgoing {
     pub text: String,
-    pub images: Vec<Image>,
+    images: Vec<paste::JoinedImage>,
     files: Vec<super::editor::JoinedFile>,
 }
 
@@ -1034,32 +1029,6 @@ impl PartialEq<&str> for Outgoing {
     fn eq(&self, text: &&str) -> bool {
         self.text == *text
     }
-}
-
-/// `text` with each `[Image #N]` that names one of its `count` images numbered `N + offset`;
-/// one that names none becomes `[Image #0]`, which never names an image: put beside other
-/// messages, it must not take one of theirs.
-fn shift_images(text: &str, count: usize, offset: usize) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for (range, number) in paste::placeholders(text) {
-        out.push_str(&text[at..range.start]);
-        let number = match (1..=count).contains(&number) {
-            true => number + offset,
-            false => 0,
-        };
-        out.push_str(&format!("[Image #{number}]"));
-        at = range.end;
-    }
-    out.push_str(&text[at..]);
-    out
-}
-
-/// Whether `text` ends with an `[Image #N]`.
-fn placeholders_end(text: &str) -> bool {
-    paste::placeholders(text)
-        .last()
-        .is_some_and(|(range, _)| range.end == text.len())
 }
 
 /// `desk-…`, as the harness names the tasks of a client.
@@ -1150,7 +1119,6 @@ impl App {
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
-            images: Vec::new(),
             clipboard_read: None,
             clipboard_serial: 0,
             undo: VecDeque::new(),
@@ -1181,6 +1149,10 @@ impl App {
             history_search: None,
             task: None,
             title: None,
+            goal: Value::Null,
+            goal_asked: 0,
+            goal_show: false,
+            goal_mutating: false,
             undo_confirmed: HashSet::new(),
             turn_edit: None,
             edit_revision: None,
@@ -1275,8 +1247,6 @@ impl App {
             prompts_run: 0,
             build_mode,
             plan_turn: false,
-            dollar_typed: false,
-            at_typed: false,
             files_listing: None,
         }
     }
@@ -1312,6 +1282,7 @@ impl App {
             "compact" => self.supports("compactionProtocol"),
             "rules" => self.supports("projectRuleProtocol"),
             "workers" => self.supports("workersProtocol"),
+            "goal" => self.supports("goalProtocol"),
             _ => true,
         }
     }
@@ -1487,11 +1458,12 @@ impl App {
     fn sessions_page(&mut self, result: Result<sessions::Page, String>) {
         self.sessions_loading = false;
         let opening = matches!(self.settings.resume, Some(Resume::Pick { .. }));
-        let (filter, selected, before_count) = match &self.dialog {
+        let (filter, selected, before_count, tree) = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => (
                 picker.filter.clone(),
                 picker.chosen().map(|choice| choice.id),
                 picker.visible().len(),
+                picker.session_tree,
             ),
             Some(Dialog::Rename {
                 picker: Some(picker),
@@ -1500,8 +1472,9 @@ impl App {
                 picker.filter.clone(),
                 picker.chosen().map(|choice| choice.id),
                 picker.visible().len(),
+                picker.session_tree,
             ),
-            _ if opening => (String::new(), None, 0),
+            _ if opening => (String::new(), None, 0, false),
             _ => return,
         };
         match result {
@@ -1519,7 +1492,7 @@ impl App {
         self.pending_send = None;
         self.apply_session_titles();
         self.sort_sessions();
-        let mut picker = self.session_picker(filter);
+        let mut picker = self.session_picker_layout(filter, tree);
         if let Some(selected) = selected {
             picker.selected = picker
                 .visible()
@@ -1623,16 +1596,22 @@ impl App {
     }
 
     /// The screen to pick a past session from, its filter kept.
-    fn session_picker(&self, filter: String) -> Picker {
-        let choices = self
-            .sessions
-            .iter()
-            .map(|past| {
+    fn session_picker_layout(&self, filter: String, tree: bool) -> Picker {
+        let rows: Vec<_> = if tree {
+            sessions::tree(&self.sessions)
+        } else {
+            self.sessions.iter().map(|past| (past, 0)).collect()
+        };
+        let choices = rows
+            .into_iter()
+            .map(|(past, depth)| {
                 let title = match past.title.is_empty() {
                     true => tr!("(no message)", "(sans message)"),
                     false => past.title.as_str(),
                 };
-                Choice::new(&past.id, title, &sessions::folder_name(&past.repo))
+                let mut choice = Choice::new(&past.id, title, &sessions::folder_name(&past.repo));
+                choice.tree_depth = depth;
+                choice
             })
             .collect();
         let mut picker = Picker::new(
@@ -1641,11 +1620,8 @@ impl App {
             choices,
         );
         picker.filter = filter;
+        picker.session_tree = tree;
         picker
-    }
-
-    fn show_sessions(&mut self, filter: String) {
-        self.dialog = Some(Dialog::Picker(self.session_picker(filter)));
     }
 
     /// The sessions sorted again, and the resume list redrawn when it is open.
@@ -1654,16 +1630,17 @@ impl App {
         if let Some(Dialog::Picker(picker)) = &self.dialog {
             if picker.kind == PickerKind::Session {
                 let filter = picker.filter.clone();
-                self.show_sessions(filter);
+                let tree = picker.session_tree;
+                self.dialog = Some(Dialog::Picker(self.session_picker_layout(filter, tree)));
             }
         }
     }
 
     /// The keys of the session screen that the other lists do not have.
     fn sessions_key(&mut self, action: Option<KeyAction>) -> bool {
-        let filter = match &self.dialog {
+        let (filter, tree) = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
-                picker.filter.clone()
+                (picker.filter.clone(), picker.session_tree)
             }
             _ => return false,
         };
@@ -1674,6 +1651,13 @@ impl App {
                 }
             }
             Some(KeyAction::SessionSort) => self.sessions_by_created = !self.sessions_by_created,
+            Some(KeyAction::SessionTree) => {
+                if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                    picker.session_tree = !tree;
+                }
+                self.refresh_session_picker();
+                return true;
+            }
             Some(KeyAction::SessionArchiveFilter | KeyAction::SessionArchiveToggle)
                 if !self.daemon_session_metadata() =>
             {
@@ -1730,13 +1714,12 @@ impl App {
             _ => return false,
         }
         self.sort_sessions();
-        self.show_sessions(filter);
+        self.dialog = Some(Dialog::Picker(self.session_picker_layout(filter, tree)));
         self.read_older_if_needed();
         true
     }
 
-    /// Asks before deleting the selected session: the harness removes its conversation,
-    /// its worktree and what was not committed there. The open session is not deleted here.
+    /// Asks before deleting the selected session from the resume screen.
     fn confirm_delete_session(&mut self) {
         let Some(Dialog::Picker(picker)) = &self.dialog else {
             return;
@@ -1746,23 +1729,81 @@ impl App {
         };
         if self.task.as_deref() == Some(choice.id.as_str()) {
             self.flash(tr!(
-                "this session is open: leave it (/new) before deleting it",
-                "cette session est ouverte : quitte-la (/new) avant de la supprimer"
+                "this session is open: use /delete",
+                "cette session est ouverte : utilise /supprimer"
             ));
             return;
         }
-        let label = choice.label;
+        let worktree = self
+            .sessions
+            .iter()
+            .find(|past| past.id == choice.id)
+            .is_some_and(|past| past.placement == "worktree");
         if let Some(Dialog::Picker(picker)) = self.dialog.take() {
-            self.dialog = Some(Dialog::Confirm {
-                title: tr!("Delete this session?", "Supprimer cette session ?"),
-                message: trf!(
-                    "{label}: its conversation, its worktree and its uncommitted changes are deleted for good.",
-                    "{label} : sa conversation, son worktree et ses changements non commités sont supprimés pour de bon."
-                ),
-                picker,
-                action: Confirmation::DeleteSession { task: choice.id },
-            });
+            self.ask_delete(choice.id, &choice.label, worktree, Some(picker));
         }
+    }
+
+    fn deleting_active(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|task| self.deleting.contains(task))
+    }
+
+    fn delete_in_progress() -> &'static str {
+        tr!("Deleting the session…", "Suppression de la session…")
+    }
+
+    fn current_delete(&mut self) {
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!("No session to delete.", "Aucune session à supprimer."));
+        };
+        if !self.can_delete_current() {
+            return self.flash(tr!(
+                "Wait for the current turn to finish before deleting the session.",
+                "Attends la fin du tour pour supprimer la session."
+            ));
+        }
+        let label = self.title.clone().unwrap_or_else(|| task.clone());
+        self.ask_delete(
+            task,
+            &label,
+            self.settings.placement.as_deref() == Some("worktree"),
+            None,
+        );
+    }
+
+    fn can_delete_current(&self) -> bool {
+        !self.busy
+            && !self.halting
+            && !self.goal_mutating
+            && self.goal["status"] != "active"
+            && self.shell_pending.is_none()
+            && self.steering.is_none()
+            && self.range_send.is_none()
+            && self.turn_edit.is_none()
+            && !self.compact_requested
+            && self.compacting_since.is_none()
+    }
+
+    fn ask_delete(&mut self, task: String, label: &str, worktree: bool, picker: Option<Picker>) {
+        let message = if worktree {
+            trf!(
+                "{label}: its conversation, its worktree and its uncommitted changes are deleted for good.",
+                "{label} : sa conversation, son worktree et ses changements non commités sont supprimés pour de bon."
+            )
+        } else {
+            trf!(
+                "{label}: its conversation is deleted for good. Its project folder is kept.",
+                "{label} : sa conversation est supprimée pour de bon. Son dossier de projet est conservé."
+            )
+        };
+        self.dialog = Some(Dialog::Confirm {
+            title: tr!("Delete this session?", "Supprimer cette session ?"),
+            message,
+            picker,
+            action: Confirmation::DeleteSession { task },
+        });
     }
 
     /// Continues a past session: its conversation on screen, its folder, its engine; the
@@ -1799,6 +1840,10 @@ impl App {
         self.reading = ReadingPosition::default();
         self.find = None;
         self.task = Some(past.id.clone());
+        self.goal = Value::Null;
+        self.goal_mutating = false;
+        self.goal_show = false;
+        self.goal_read(false);
         self.task_instance = Some(past.instance.clone());
         self.title = if self.daemon_session_metadata() {
             self.session_metadata
@@ -3240,11 +3285,13 @@ impl App {
 
     fn logout_picker(&mut self, attempt: u32) -> Option<&mut Picker> {
         match &mut self.dialog {
-            Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. })
-                if picker.kind == PickerKind::Logout && attempt == self.sign_ins =>
-            {
-                Some(picker)
-            }
+            Some(
+                Dialog::Picker(picker)
+                | Dialog::Confirm {
+                    picker: Some(picker),
+                    ..
+                },
+            ) if picker.kind == PickerKind::Logout && attempt == self.sign_ins => Some(picker),
             _ => None,
         }
     }
@@ -3330,7 +3377,7 @@ impl App {
                     tr!("Sign out of this account?", "Se déconnecter de ce compte ?")
                 },
                 message: format!("{} · {}", choice.label, choice.hint),
-                picker,
+                picker: Some(picker),
                 action: Confirmation::Logout(target),
             });
         }
@@ -4705,7 +4752,7 @@ impl App {
                 self.key(key);
                 if !finding && self.find.is_none() && self.history_search.is_none() {
                     self.absorb_images();
-                    self.number_images();
+                    self.editor.number_images();
                 }
             }
             Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
@@ -4926,16 +4973,12 @@ impl App {
         }
     }
 
-    fn snapshot(&self) -> Draft {
-        Draft {
-            editor: self.editor.clone(),
-            images: self.images.clone(),
-        }
+    fn snapshot(&self) -> Editor {
+        self.editor.clone()
     }
 
-    fn restore_draft(&mut self, draft: Draft) {
-        self.editor = draft.editor;
-        self.images = draft.images;
+    fn restore_draft(&mut self, draft: Editor) {
+        self.editor = draft;
     }
 
     /// What can edit the composer, with consecutive typed characters grouped together.
@@ -4977,7 +5020,7 @@ impl App {
         }
     }
 
-    fn remember_edit(&mut self, before: Draft) {
+    fn remember_edit(&mut self, before: Editor) {
         if self.undo.len() == UNDO_STEPS {
             self.undo.pop_front();
         }
@@ -5032,10 +5075,9 @@ impl App {
             Some(paste::Clipboard::Png(bytes)) => {
                 self.plan_offer = None;
                 self.editor.delete_selection();
-                self.images.push(Image::Png(bytes.into()));
-                self.editor
-                    .insert_str(&format!("[Image #{}] ", self.images.len()));
-                self.number_images();
+                self.editor.insert_image(Image::Png(bytes.into()));
+                self.editor.insert(' ');
+                self.editor.number_images();
             }
             None => self.flash(tr!(
                 "could not read the clipboard: paste an image path on this machine",
@@ -5054,7 +5096,7 @@ impl App {
         }
         self.paste(text);
         self.absorb_images();
-        self.number_images();
+        self.editor.number_images();
     }
 
     /// A path of an image in the message becomes `[Image #N]`, however it came: typed, or
@@ -5064,66 +5106,22 @@ impl App {
         if self.shell_mode || !paste::may_name_image(self.editor.text()) {
             return;
         }
-        let count = self.images.len();
-        self.editor.rewrite(|text| {
-            let (rewritten, found) = paste::resolve_images(text, self.images.len());
-            if found.is_empty() {
-                return text.to_owned();
-            }
-            self.images.extend(found.into_iter().map(Image::Path));
-            rewritten
+        let count = self.editor.image_ranges().count();
+        let mut next = count;
+        self.editor.resolve_images(|text| {
+            let (rewritten, found) = paste::resolve_images(text, next);
+            next += found.len();
+            (rewritten, found)
         });
-        // A space after the new placeholder, as Codex leaves one: the next paste is its own word.
-        let (before, after) = self.editor.split();
-        if self.images.len() > count
-            && placeholders_end(before)
-            && !after.starts_with(char::is_whitespace)
+        if next > count
+            && self
+                .editor
+                .image_ranges()
+                .any(|range| range.end == self.editor.cursor())
+            && !self.editor.split().1.starts_with(char::is_whitespace)
         {
             self.editor.insert(' ');
         }
-    }
-
-    /// The images follow the placeholders the message still holds: a deleted one goes, and
-    /// the others are numbered again from 1, in their order in the message.
-    fn number_images(&mut self) {
-        let (before, after) = self.editor.split();
-        let found: Vec<usize> = paste::placeholders(before)
-            .into_iter()
-            .chain(paste::placeholders(after))
-            .map(|(_, number)| number)
-            .collect();
-        let in_order = found
-            .iter()
-            .enumerate()
-            .all(|(at, number)| *number == at + 1);
-        if in_order && found.len() == self.images.len() {
-            return;
-        }
-        // A number with no image (typed by hand, recalled from the history) becomes
-        // `[Image #0]`, which never names one: an image pasted later never takes it.
-        let mut images = Vec::new();
-        let renumbered: Vec<Option<usize>> = found
-            .iter()
-            .map(|number| {
-                let image = self.images.get(number.wrapping_sub(1))?;
-                images.push(image.clone());
-                Some(images.len())
-            })
-            .collect();
-        let mut next = renumbered.into_iter();
-        self.editor.rewrite(|side| {
-            let mut out = String::with_capacity(side.len());
-            let mut at = 0;
-            for (range, _) in paste::placeholders(side) {
-                out.push_str(&side[at..range.start]);
-                let number = next.next().flatten().unwrap_or(0);
-                out.push_str(&format!("[Image #{number}]"));
-                at = range.end;
-            }
-            out.push_str(&side[at..]);
-            out
-        });
-        self.images = images;
     }
 
     /// A paste goes into the message, its images as `[Image #N]`.
@@ -5138,24 +5136,22 @@ impl App {
                 "cette image n’est pas sur cette machine (collée via SSH ?) : copie-la ici, puis colle son chemin"
             ));
         }
-        let (mut text, images) = paste::resolve(text, self.images.len());
-        if !images.is_empty() && placeholders_end(&text) {
+        let (mut text, images) = paste::resolve(text, self.editor.image_ranges().count());
+        if images
+            .last()
+            .is_some_and(|image| image.range.end == text.len())
+        {
             text.push(' ');
         }
-        self.images.extend(images.into_iter().map(Image::Path));
-        self.editor.insert_str(&text);
+        self.editor.insert_resolved(&text, images);
     }
 
     /// The images the message still names, as data URLs for the harness.
     fn images(message: &Outgoing) -> Result<Vec<Value>, String> {
-        let text = &message.text;
         let mut images = Vec::new();
-        for (at, image) in message.images.iter().enumerate() {
+        for (at, attachment) in message.images.iter().enumerate() {
             let number = at + 1;
-            if !text.contains(&format!("[Image #{number}]")) {
-                continue;
-            }
-            let (bytes, path) = match image {
+            let (bytes, path) = match &attachment.image {
                 Image::Path(path) => (attachment::read(path, number)?, Some(path.as_path())),
                 Image::Png(bytes) => (bytes.to_vec(), None),
             };
@@ -5221,7 +5217,7 @@ impl App {
         let wanted = (|| {
             // The list of past sessions is open: one of them may be what runs next.
             let resuming = self.settings.resume.is_some()
-                || matches!(&self.dialog, Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. }) if picker.kind == PickerKind::Session);
+                || matches!(&self.dialog, Some(Dialog::Picker(picker) | Dialog::Confirm { picker: Some(picker), .. }) if picker.kind == PickerKind::Session);
             let fresh = self.task.is_none()
                 && self.past.is_none()
                 && !resuming
@@ -5470,6 +5466,87 @@ impl App {
         self.task.is_some() && self.task.as_deref() == event["taskId"].as_str()
     }
 
+    fn goal_request(&mut self, method: &'static str, params: Value, show: bool) {
+        let Some(task) = self.task.clone() else {
+            return;
+        };
+        self.goal_asked += 1;
+        self.goal_show |= show;
+        self.call(Call::Goal(task, self.goal_asked), method, params);
+    }
+
+    fn goal_read(&mut self, show: bool) {
+        if self.supports("goalProtocol") && !self.goal_mutating {
+            self.goal_request("harness_goal_get", json!({ "taskId": self.task }), show);
+        }
+    }
+
+    fn goal_command(&mut self, args: &str) {
+        if self.deleting_active() {
+            return self.flash(Self::delete_in_progress());
+        }
+        if !self.supports("goalProtocol") {
+            return self.flash(tr!(
+                "Goals are unavailable. Enable runtime.goal on a compatible harness.",
+                "Objectifs indisponibles. Active runtime.goal sur un harness compatible."
+            ));
+        }
+        if self.goal_mutating {
+            return self.flash(tr!("Updating the goal…", "Mise à jour de l’objectif…"));
+        }
+        let args = args.trim();
+        if args.is_empty() {
+            if self.task.is_none() {
+                self.flash(tr!(
+                    "No session goal. Use /goal <objective>.",
+                    "Aucun objectif. Utilise /objectif <texte>."
+                ));
+            } else {
+                self.goal_read(true);
+            }
+            return;
+        }
+        let action = match args {
+            "pause" => Some("pause"),
+            "resume" | "reprendre" => Some("resume"),
+            "clear" | "effacer" => Some("clear"),
+            _ => None,
+        };
+        if self.task.is_none() && action.is_some() {
+            return self.flash(tr!("No session goal.", "Aucun objectif de session."));
+        }
+        if self.task.is_none() || self.closed && matches!(action, None | Some("resume")) {
+            self.editor.set(format!("/goal {}", action.unwrap_or(args)));
+            return self.submit_message();
+        }
+        self.goal_mutating = true;
+        let (method, params) = match action {
+            Some(action) => (
+                "harness_goal_control",
+                json!({ "taskId": self.task, "action": action }),
+            ),
+            None => (
+                "harness_goal_set",
+                json!({ "taskId": self.task, "objective": args }),
+            ),
+        };
+        self.goal_request(method, params, true);
+    }
+
+    pub fn goal_summary(&self) -> Option<(&str, &str)> {
+        let status = match self.goal["status"].as_str()? {
+            "active" => tr!("active", "actif"),
+            "paused" => tr!("paused", "en pause"),
+            "blocked" => tr!("blocked", "bloqué"),
+            "budget_limited" => tr!("limit reached", "limite atteinte"),
+            "completed" => tr!("reached", "atteint"),
+            "error" => tr!("failed", "en échec"),
+            "cleared" => return None,
+            other => other,
+        };
+        Some((self.goal["objective"].as_str()?, status))
+    }
+
     fn event(&mut self, event: &Value) {
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Workers)
             && self.worker_coordinator() == event["taskId"].as_str()
@@ -5569,6 +5646,26 @@ impl App {
                 }
             }
             "entries" if self.mine(event) => {
+                if event["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|block| {
+                                block["kind"] == "goal.status"
+                                    || entry["role"] == "user"
+                                        && block["text"]
+                                            .as_str()
+                                            .is_some_and(|text| text.starts_with("/goal "))
+                            })
+                    })
+                {
+                    self.goal_read(false);
+                }
                 let old = self.transcript.items.len();
                 self.transcript.live_entries(
                     &event["entries"],
@@ -5610,6 +5707,19 @@ impl App {
                 self.start_alone(event["error"].as_str().unwrap_or_default().to_owned());
             }
             "status" if self.mine(event) => {
+                if self.deleting_active() {
+                    return;
+                }
+                if event["state"] == "running"
+                    && !self.busy
+                    && (self.goal_mutating || self.goal["status"] == "active")
+                {
+                    self.transcript.begin_turn(self.head());
+                    self.busy = true;
+                    self.stop_asked = false;
+                    self.turn_started = Some(Instant::now());
+                    self.turn_usd = self.activity.usd;
+                }
                 if let Some(error) = event["error"].as_str() {
                     if self.settings.engine.as_deref() == Some(OPENAI_COMPATIBLE)
                         && (error.contains(" answered HTTP 401 (")
@@ -5765,6 +5875,9 @@ impl App {
     /// task, the next message starts one. What the harness says of the folder may be why.
     fn start_failed(&mut self) {
         self.task = None;
+        self.goal = Value::Null;
+        self.goal_mutating = false;
+        self.goal_show = false;
         self.task_instance = None;
         // No task: no stopped turn of it to wait for, the queue moves on.
         self.halting = false;
@@ -5786,6 +5899,30 @@ impl App {
 
     fn reply(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
+            (Call::Goal(task, asked), result)
+                if self.task.as_ref() == Some(&task) && self.goal_asked == asked =>
+            {
+                let mutated = std::mem::take(&mut self.goal_mutating);
+                let show = std::mem::take(&mut self.goal_show);
+                match result {
+                    Ok(goal) => {
+                        self.goal = goal;
+                        if show {
+                            let message = self.goal_summary().map_or_else(
+                                || tr!("No session goal.", "Aucun objectif de session.").to_owned(),
+                                |(objective, status)| format!("{status} · {objective}"),
+                            );
+                            self.toast(message);
+                        }
+                    }
+                    Err(error) if show => self.flash(error),
+                    Err(_) => {}
+                }
+                if mutated {
+                    self.goal_read(false);
+                }
+            }
+            (Call::Goal(..), _) => {}
             (Call::Prepare(task), result)
                 if self
                     .prepared
@@ -6048,10 +6185,24 @@ impl App {
                 match answer {
                     Ok(_) => {
                         self.all_sessions.retain(|past| past.id != task);
+                        if self.task.as_ref() == Some(&task) {
+                            self.new_session(false);
+                        }
+                        self.states.remove(&task);
                         self.toast(tr!("session deleted", "session supprimée"));
                     }
-                    // Kept: its row comes back.
-                    Err(error) => self.flash(error),
+                    // Kept: its row comes back. Deletion may already have closed the engine.
+                    Err(error) => {
+                        if self.task.as_ref() == Some(&task)
+                            && self
+                                .states
+                                .get(&task)
+                                .is_some_and(|state| matches!(state.as_str(), "closed" | "failed"))
+                        {
+                            self.closed = true;
+                        }
+                        self.flash(error);
+                    }
                 }
                 self.refresh_session_list();
             }
@@ -6296,7 +6447,6 @@ impl App {
                         if let Some(prompt) = prompt {
                             let before = self.snapshot();
                             self.editor.set(prompt);
-                            self.images.clear();
                             self.clipboard_read = None;
                             self.remember_edit(before);
                         }
@@ -6928,6 +7078,20 @@ impl App {
                     self.key(cancel);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.dialog.is_some()
+                    && self
+                        .drawn
+                        .borrow()
+                        .dialog
+                        .is_some_and(|area| !area.contains(column, row)) =>
+            {
+                self.drag = None;
+                self.hover = None;
+                if let Some(cancel) = self.keys.event(KeyAction::Cancel) {
+                    self.key(cancel);
+                }
+            }
             // A click on a row of the MCP panel selects it, as the arrows do.
             MouseEventKind::Down(MouseButton::Left) if self.mcp_open() => {
                 self.drag = None;
@@ -6988,12 +7152,9 @@ impl App {
                     if self.editor.expand_paste_at(at) {
                         return;
                     }
-                    let text = self.editor.text();
-                    let found = paste::placeholders(text)
-                        .into_iter()
-                        .find(|(range, _)| range.start <= at && at < range.end);
+                    let found = self.editor.image_ranges().find(|range| range.contains(&at));
                     match found {
-                        Some((range, _)) => self.editor.select(range),
+                        Some(range) => self.editor.select(range),
                         None => self.editor.place(at),
                     }
                     let anchor = self
@@ -7704,6 +7865,7 @@ impl App {
                 self.editor.backspace();
                 self.editor.insert('#');
             }
+            Some(ReopenMention) if !self.shell_mode => self.reopen_mention(),
             Some(CycleMode) => self.cycle_mode(),
             Some(Commands) => self.open_commands(String::new()),
             Some(Details) => self.expanded = !self.expanded,
@@ -7712,17 +7874,12 @@ impl App {
             Some(Newline) => self.editor.insert('\n'),
             Some(Kill) => {
                 if let Some(editor) = self.editor.kill_to_end() {
-                    self.killed = Some(Draft {
-                        editor,
-                        images: self.images.clone(),
-                    });
+                    self.killed = Some(editor);
                 }
             }
             Some(Yank) if !self.shell_mode => {
-                if let Some(Draft { mut editor, images }) = self.killed.clone() {
-                    editor.rewrite(|text| shift_images(text, images.len(), self.images.len()));
+                if let Some(editor) = self.killed.clone() {
                     self.editor.insert_fragment(editor);
-                    self.images.extend(images);
                 }
             }
             Some(ClearDraft) => {
@@ -7744,8 +7901,7 @@ impl App {
             // The last message in line comes back to be edited.
             Some(Up) if !self.shell_mode && self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
-                    self.editor.set(message.text);
-                    self.images = message.images;
+                    self.insert_outgoing(message);
                 }
             }
             Some(Up) => self.move_in_draft(false),
@@ -7774,13 +7930,34 @@ impl App {
             }
             '$' if self.word_starts() => {
                 self.editor.insert('$');
-                self.open_skills(true);
+                self.open_skills(Some(String::new()));
             }
             '@' if self.ssh_host().is_none() && self.word_starts() => {
                 self.editor.insert('@');
-                self.open_files();
+                self.open_files(String::new());
             }
-            _ => self.editor.insert(ch),
+            _ => {
+                self.editor.insert(ch);
+                if !ch.is_whitespace() {
+                    self.reopen_mention();
+                }
+            }
+        }
+    }
+
+    fn reopen_mention(&mut self) {
+        let (before, after) = self.editor.split();
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            return;
+        }
+        let word = before
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        if let Some(filter) = word.strip_prefix('@').filter(|_| self.ssh_host().is_none()) {
+            self.open_files(filter.to_owned());
+        } else if let Some(filter) = word.strip_prefix('$') {
+            self.open_skills(Some(filter.to_owned()));
         }
     }
 
@@ -7845,7 +8022,6 @@ impl App {
             .matched
             .map_or_else(String::new, |at| entries[at].clone());
         self.editor.set(preview);
-        self.images.clear();
     }
 
     fn finish_history_search(&mut self, accept: bool) {
@@ -8081,8 +8257,7 @@ impl App {
     }
 
     /// The list of the skills and agents to name; `typed`: opened on a `$` of the input.
-    fn open_skills(&mut self, typed: bool) {
-        self.dollar_typed = typed;
+    fn open_skills(&mut self, filter: Option<String>) {
         let choices = match &self.catalog {
             Catalog::Loaded(entries) => entries
                 .iter()
@@ -8117,7 +8292,8 @@ impl App {
             choices,
         );
         picker.empty = Some(empty);
-        picker.inline = typed;
+        picker.inline = filter.is_some();
+        picker.filter = filter.unwrap_or_default();
         self.dialog = Some(Dialog::Picker(picker));
     }
 
@@ -8126,16 +8302,17 @@ impl App {
     ///
     /// The list opens at once and fills when the listing, run on its own thread (a large
     /// repository or a slow disk never freezes the screen), comes back.
-    fn open_files(&mut self) {
-        self.at_typed = true;
+    fn open_files(&mut self, filter: String) {
         let mut picker = Picker::new(
             PickerKind::File,
             tr!("Files & folders", "Fichiers et dossiers"),
             Vec::new(),
         );
+        let prefix = files::external_prefix(&filter).to_owned();
+        picker.filter = filter;
         picker.inline = true;
         self.dialog = Some(Dialog::Picker(picker));
-        self.browse_files(String::new());
+        self.browse_files(prefix);
     }
 
     fn browse_files(&mut self, prefix: String) {
@@ -8154,7 +8331,7 @@ impl App {
                 let listed = if prefix.is_empty() {
                     Ok(files::paths(&folder))
                 } else {
-                    files::parent_paths(&folder, &prefix).map_err(|error| error.to_string())
+                    files::external_paths(&folder, &prefix).map_err(|error| error.to_string())
                 };
                 let _ = tx.send(Msg::Reply(
                     Call::Files(folder, prefix),
@@ -8180,7 +8357,7 @@ impl App {
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             return;
         };
-        if picker.kind != PickerKind::File || files::parent_prefix(&picker.filter) != prefix {
+        if picker.kind != PickerKind::File || files::external_prefix(&picker.filter) != prefix {
             return;
         }
         let Ok(paths) = paths else {
@@ -8308,11 +8485,7 @@ impl App {
             (None, false) if !entries.is_empty() => {
                 // What is being typed waits for the way back down, its images with it: they
                 // never go with a recalled message's `[Image #N]`.
-                let images = std::mem::take(&mut self.images);
-                self.draft = Some(Draft {
-                    editor: std::mem::take(&mut self.editor),
-                    images,
-                });
+                self.draft = Some(std::mem::take(&mut self.editor));
                 Some(entries.len() - 1)
             }
             (Some(at), false) => Some(at.saturating_sub(1)),
@@ -8392,8 +8565,13 @@ impl App {
         if typed.trim_end().is_empty() {
             return;
         }
+        let (name, args) = dialog::slash_parts(typed);
+        if typed.starts_with('/') && dialog::command_of(name) == Some("goal") {
+            let args = args.unwrap_or_default().to_owned();
+            self.editor.take();
+            return self.goal_command(&args);
+        }
         if !typed.contains('\n') && typed.starts_with('/') {
-            let (name, args) = dialog::slash_parts(typed);
             if let Some(command) = dialog::command_of(name) {
                 if let Some(title) = args
                     .map(str::trim)
@@ -8445,6 +8623,9 @@ impl App {
 
     /// The input goes as a message: now, steering the turn, or in line after it.
     fn submit_message(&mut self) {
+        if self.deleting_active() {
+            return self.flash(Self::delete_in_progress());
+        }
         if self.lost {
             return self.flash(tr!(
                 "the daemon stopped: restart orcli",
@@ -8458,10 +8639,9 @@ impl App {
             return self.flash(tr!("loading the session…", "session en chargement…"));
         }
         let message = self.outgoing();
-        if let Some((task, turn)) = self
-            .steering_target()
-            .filter(|_| message.files.is_empty() && Self::steerable(&message.text, &message.images))
-        {
+        if let Some((task, turn)) = self.steering_target().filter(|_| {
+            message.files.is_empty() && message.images.is_empty() && Self::steerable(&message.text)
+        }) {
             let task = task.to_owned();
             let params = json!({ "taskId": task, "expectedTurn": turn, "text": message.text });
             self.steering = Some(Steering {
@@ -8595,6 +8775,9 @@ impl App {
     }
 
     fn submit_shell(&mut self) {
+        if self.deleting_active() {
+            return self.flash(Self::delete_in_progress());
+        }
         if self.shell_pending.is_some() || self.editor.text().trim().is_empty() {
             return;
         }
@@ -8625,26 +8808,25 @@ impl App {
         self.shell_pending.is_some()
     }
 
-    fn steerable(text: &str, images: &[Image]) -> bool {
-        images.is_empty()
-            && text.len() <= 16_384
+    fn steerable(text: &str) -> bool {
+        text.len() <= 16_384
             && !text.contains('\0')
-            && paste::placeholders(text).is_empty()
             && matches!(super::ranges::mentions(text), Ok(ranges) if ranges.is_empty())
     }
 
     pub fn composer_steers(&self) -> bool {
         self.steering_target().is_some()
             && !self.editor.has_files()
-            && Self::steerable(&self.editor.expanded(), &self.images)
+            && self.editor.image_ranges().next().is_none()
+            && Self::steerable(&self.editor.expanded())
     }
 
     fn outgoing(&self) -> Outgoing {
-        let (text, files) = self.editor.expanded_with_files();
+        let (text, files, images) = self.editor.expanded_with_attachments();
         Outgoing {
             text,
             files,
-            images: self.images.clone(),
+            images,
         }
     }
 
@@ -8660,7 +8842,6 @@ impl App {
     /// The input is empty again: what it held went, or waits in line, with its images.
     fn take_input(&mut self) {
         self.editor.take();
-        self.images.clear();
         self.undo.clear();
         self.redo.clear();
     }
@@ -8902,7 +9083,6 @@ impl App {
         self.finish_history_search(false);
         let typed = self.outgoing();
         self.editor.take();
-        self.images.clear();
         for message in messages.into_iter().chain([typed]) {
             if message.text.is_empty() {
                 continue;
@@ -8910,23 +9090,37 @@ impl App {
             if !self.editor.is_empty() {
                 self.editor.insert('\n');
             }
-            let offset = self.images.len();
-            let mut start = 0;
-            for file in message.files {
-                let before = &message.text[start..file.range.start];
-                self.editor
-                    .insert_verbatim(&shift_images(before, message.images.len(), offset));
-                start = file.range.end;
-                self.editor.join_file(&message.text[file.range], file.block);
-            }
-            self.editor.insert_verbatim(&shift_images(
-                &message.text[start..],
-                message.images.len(),
-                offset,
-            ));
-            self.images.extend(message.images);
+            self.insert_outgoing(message);
         }
-        self.number_images();
+        self.editor.number_images();
+    }
+
+    fn insert_outgoing(&mut self, message: Outgoing) {
+        let mut images = message.images.into_iter().peekable();
+        let mut start = 0;
+        for file in message.files {
+            while images
+                .peek()
+                .is_some_and(|image| image.range.end <= file.range.start)
+            {
+                let image = images.next().expect("peeked image");
+                self.editor
+                    .insert_verbatim(&message.text[start..image.range.start]);
+                self.editor.insert_image(image.image);
+                start = image.range.end;
+            }
+            self.editor
+                .insert_verbatim(&message.text[start..file.range.start]);
+            start = file.range.end;
+            self.editor.join_file(&message.text[file.range], file.block);
+        }
+        for image in images {
+            self.editor
+                .insert_verbatim(&message.text[start..image.range.start]);
+            self.editor.insert_image(image.image);
+            start = image.range.end;
+        }
+        self.editor.insert_verbatim(&message.text[start..]);
     }
 
     /// Sends a message, or says why it cannot go yet, having sent nothing.
@@ -9164,16 +9358,6 @@ impl App {
             "permissionMode": self.settings.mode,
         });
         let images = Self::images(message)?;
-        // A marker with no image (a message recalled from the history) would go as bare text.
-        if let Some((_, number)) = paste::placeholders(&message.text)
-            .into_iter()
-            .find(|(_, number)| message.images.get(number.wrapping_sub(1)).is_none())
-        {
-            return Err(trf!(
-                "[Image #{number}] has no image attached any more: paste it again, or remove it",
-                "[Image #{number}] n’a plus d’image jointe : colle-la à nouveau, ou retire-la"
-            ));
-        }
         if !images.is_empty() {
             params["images"] = json!(images);
         }
@@ -9632,7 +9816,9 @@ impl App {
             self.undo_confirmed.insert(task);
         }
         if let Some(prompt) = result["prompt"].as_str() {
-            if !redo || (self.images.is_empty() && self.editor.expanded() == prompt) {
+            if !redo
+                || (self.editor.image_ranges().next().is_none() && self.editor.expanded() == prompt)
+            {
                 self.finish_history_search(false);
                 let before = self.snapshot();
                 self.editor.set(if redo {
@@ -9640,7 +9826,6 @@ impl App {
                 } else {
                     prompt.to_owned()
                 });
-                self.images.clear();
                 self.clipboard_read = None;
                 self.history_at = None;
                 self.draft = None;
@@ -9863,6 +10048,10 @@ impl App {
         let past = Past {
             id: id.clone(),
             coordinator: None,
+            origin: Some(sessions::ForkOrigin {
+                task: source.clone(),
+                turn: point.turn,
+            }),
             repo: self.settings.folder.clone(),
             engine: self.settings.engine.clone().unwrap_or_default(),
             engine_named: true,
@@ -9918,11 +10107,13 @@ impl App {
 
     fn rules_picker(&mut self) -> Option<&mut Picker> {
         match &mut self.dialog {
-            Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. })
-                if picker.kind == PickerKind::Rules =>
-            {
-                Some(picker)
-            }
+            Some(
+                Dialog::Picker(picker)
+                | Dialog::Confirm {
+                    picker: Some(picker),
+                    ..
+                },
+            ) if picker.kind == PickerKind::Rules => Some(picker),
             _ => None,
         }
     }
@@ -9949,7 +10140,7 @@ impl App {
             self.dialog = Some(Dialog::Confirm {
                 title: tr!("Revoke project rule?", "Révoquer la règle du projet ?"),
                 message: trf!("{tool} on {server}", "{tool} sur {server}"),
-                picker,
+                picker: Some(picker),
                 action: Confirmation::RevokeRule {
                     project,
                     rule: choice.id,
@@ -9970,7 +10161,7 @@ impl App {
         else {
             return;
         };
-        self.dialog = Some(Dialog::Picker(picker));
+        self.dialog = picker.map(Dialog::Picker);
         if action == Some(KeyAction::Submit) {
             match pending {
                 Confirmation::Logout(target) => {
@@ -9994,6 +10185,12 @@ impl App {
                     json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
                 ),
                 Confirmation::DeleteSession { task } => {
+                    if self.task.as_ref() == Some(&task) && !self.can_delete_current() {
+                        return self.flash(tr!(
+                            "Wait for the current turn to finish before deleting the session.",
+                            "Attends la fin du tour pour supprimer la session."
+                        ));
+                    }
                     self.call(
                         Call::SessionDeleted(task.clone()),
                         "harness_delete",
@@ -10986,7 +11183,7 @@ impl App {
             self.dialog = Some(Dialog::Confirm {
                 title: tr!("Interrupt sub-agent?", "Interrompre le sous-agent ?"),
                 message: trf!("Stop {label}?", "Arrêter {label} ?"),
-                picker,
+                picker: Some(picker),
                 action: Confirmation::InterruptAgent {
                     task,
                     turn,
@@ -11311,10 +11508,11 @@ impl App {
             _ => return,
         };
         let filter = picker.filter.clone();
+        let tree = picker.session_tree;
         let selected = picker.chosen();
         let index = picker.selected;
         self.sort_sessions();
-        let mut picker = self.session_picker(filter);
+        let mut picker = self.session_picker_layout(filter, tree);
         let visible = picker.visible();
         picker.selected = selected
             .and_then(|choice| visible.iter().position(|row| row.id == choice.id))
@@ -11377,8 +11575,59 @@ impl App {
         }
     }
 
+    fn new_session(&mut self, close: bool) {
+        self.cancel_range_send();
+        if let Some(previous) = self.project_system.take() {
+            let current = config::project_system(&self.settings.folder);
+            if previous != current {
+                self.drop_prepared();
+            }
+            self.project_system = Some(current);
+        }
+        self.engine_switch = None;
+        self.previous_engine = None;
+        if let Some(task) = self.task.take() {
+            if close {
+                self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+            }
+            // Without a project, the new session gets a folder of its own too.
+            if let Some(own) = self.own_folder.clone().filter(|own| own.task == task) {
+                self.work_alone(own.reason);
+            }
+        }
+        // A turn stopped on the task left behind ends there: its idle no longer
+        // concerns this session, whose messages go at once.
+        self.halting = false;
+        self.compact_requested = false;
+        self.compacting_since = None;
+        self.task_instance = None;
+        self.goal = Value::Null;
+        self.goal_mutating = false;
+        self.goal_show = false;
+        self.transcript = Transcript::default();
+        self.title = None;
+        self.activity = Activity::default();
+        self.activity_events.clear();
+        self.reset_turn_edits();
+        self.cards.clear();
+        self.forget_asked();
+        // The input keeps its text and its images together for the new session.
+        (self.past, self.closed) = (None, false);
+        self.turns = 0;
+        self.reading = ReadingPosition::default();
+        self.find = None;
+        // A new session: where it goes is read again, its model list follows.
+        if let Some(engine) = self.settings.engine.clone() {
+            self.refresh_login(&engine);
+        }
+        self.sync_models();
+    }
+
     fn command(&mut self, id: &str) {
         self.dialog = None;
+        if self.deleting_active() && id != "quit" {
+            return self.flash(Self::delete_in_progress());
+        }
         match id {
             "new" | "review" if self.ssh_host().is_some() => self.flash(tr!(
                 "Use /resume to choose an existing SSH session",
@@ -11393,48 +11642,8 @@ impl App {
                 "En attente de la réponse du tour au message…"
             )),
             "new" if self.busy => self.flash(busy()),
-            "new" => {
-                self.cancel_range_send();
-                if let Some(previous) = self.project_system.take() {
-                    let current = config::project_system(&self.settings.folder);
-                    if previous != current {
-                        self.drop_prepared();
-                    }
-                    self.project_system = Some(current);
-                }
-                self.engine_switch = None;
-                self.previous_engine = None;
-                if let Some(task) = self.task.take() {
-                    self.call(Call::Close, "harness_close", json!({ "taskId": task }));
-                    // Without a project, the new session gets a folder of its own too.
-                    if let Some(own) = self.own_folder.clone().filter(|own| own.task == task) {
-                        self.work_alone(own.reason);
-                    }
-                }
-                // A turn stopped on the task left behind ends there: its idle no longer
-                // concerns this session, whose messages go at once.
-                self.halting = false;
-                self.compact_requested = false;
-                self.compacting_since = None;
-                self.task_instance = None;
-                self.transcript = Transcript::default();
-                self.title = None;
-                self.activity = Activity::default();
-                self.activity_events.clear();
-                self.reset_turn_edits();
-                self.cards.clear();
-                self.forget_asked();
-                // The input keeps its text and its images together for the new session.
-                (self.past, self.closed) = (None, false);
-                self.turns = 0;
-                self.reading = ReadingPosition::default();
-                self.find = None;
-                // A new session: where it goes is read again, its model list follows.
-                if let Some(engine) = self.settings.engine.clone() {
-                    self.refresh_login(&engine);
-                }
-                self.sync_models();
-            }
+            "new" => self.new_session(true),
+            "delete" => self.current_delete(),
             "engine" if self.task.is_some() && !self.can_switch_engine() => self.flash(busy()),
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
@@ -11526,7 +11735,8 @@ impl App {
             // `[↓]` on the status line: back to the end of the conversation, as ctrl+end.
             "follow" => self.follow_conversation(),
             "plan" => self.toggle_plan(),
-            "skills" => self.open_skills(false),
+            "goal" => self.goal_command(""),
+            "skills" => self.open_skills(None),
             "agents" => self.open_agents(),
             "workers" => self.open_workers(),
             "rules" => self.open_rules(),
@@ -12042,16 +12252,10 @@ impl App {
             }
             // The `$` typed is replaced by the name, a space after it.
             PickerKind::Skill => {
-                if self.dollar_typed && self.editor.split().0.ends_with('$') {
-                    self.editor.backspace();
-                }
                 self.editor.insert_str(&format!("${} ", choice.id));
             }
             // The `@` typed becomes `@path`, a space after it.
             PickerKind::File => {
-                if self.at_typed && self.editor.split().0.ends_with('@') {
-                    self.editor.backspace();
-                }
                 let path = choice.id;
                 if path.ends_with('/') {
                     self.editor.insert_str(&format!("@{path} "));
@@ -12103,12 +12307,46 @@ impl App {
         }
     }
 
-    pub fn edited_externally(&mut self, result: Result<String, String>) {
+    /// External editing uses unique placeholders so ordinary text can never acquire an image.
+    pub fn external_draft(&self) -> (String, Vec<(String, Image)>) {
+        let (mut text, _, images) = self.editor.expanded_with_attachments();
+        let draft = new_task_id();
+        let mut tags = Vec::new();
+        for (index, image) in images.into_iter().enumerate().rev() {
+            let tag = format!("[Image #{} {draft}]", index + 1);
+            text.replace_range(image.range, &tag);
+            tags.push((tag, image.image));
+        }
+        (text, tags)
+    }
+
+    pub fn edited_externally(
+        &mut self,
+        result: Result<String, String>,
+        tags: Vec<(String, Image)>,
+    ) {
         match result {
             Ok(text) => {
                 let before = self.snapshot();
-                self.editor.set(text);
-                self.number_images();
+                let mut images: Vec<_> = tags
+                    .into_iter()
+                    .filter_map(|(tag, image)| {
+                        let start = text.find(&tag)?;
+                        Some(paste::JoinedImage {
+                            range: start..start + tag.len(),
+                            image,
+                        })
+                    })
+                    .collect();
+                images.sort_by_key(|image| image.range.start);
+                self.editor.take();
+                let mut start = 0;
+                for image in images {
+                    self.editor.insert_verbatim(&text[start..image.range.start]);
+                    self.editor.insert_image(image.image);
+                    start = image.range.end;
+                }
+                self.editor.insert_verbatim(&text[start..]);
                 self.remember_edit(before);
                 self.clipboard_read = None;
                 self.plan_offer = None;
@@ -12128,7 +12366,7 @@ impl App {
         // The character that opened the menu, then its filter.
         let typed = picker.filter.chars().count() + 1;
         let kind = picker.kind;
-        let parent = files::parent_prefix(&picker.filter).to_owned();
+        let parent = files::external_prefix(&picker.filter).to_owned();
         let values = !matches!(
             kind,
             PickerKind::Command | PickerKind::Skill | PickerKind::File
@@ -12193,8 +12431,9 @@ impl App {
                     self.submit();
                 }
             }
-            KeyCode::Tab
+            KeyCode::Enter | KeyCode::Tab
                 if kind == PickerKind::File
+                    && (key.code == KeyCode::Tab || !parent.is_empty())
                     && chosen
                         .as_ref()
                         .is_some_and(|choice| choice.id.ends_with('/')) =>
@@ -12217,7 +12456,7 @@ impl App {
                     .flatten();
                 if let Some(choice) = chosen.as_ref().filter(|choice| {
                     kind == PickerKind::File
-                        && choice.id.starts_with("../")
+                        && !files::external_prefix(&choice.id).is_empty()
                         && !choice.id.ends_with('/')
                 }) {
                     let name = &choice.id;
@@ -12274,7 +12513,7 @@ impl App {
         }
         if kind == PickerKind::File {
             if let Some(Dialog::Picker(picker)) = &self.dialog {
-                let prefix = files::parent_prefix(&picker.filter);
+                let prefix = files::external_prefix(&picker.filter);
                 if picker.kind == PickerKind::File && parent != prefix {
                     self.browse_files(prefix.to_owned());
                 }
@@ -12475,15 +12714,6 @@ fn edit_line(
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
-
-    /// What the input holds as `text`, with the images pasted in it.
-    fn outgoing(app: &App, text: &str) -> Outgoing {
-        Outgoing {
-            text: text.to_owned(),
-            images: app.images.clone(),
-            files: Vec::new(),
-        }
-    }
 
     /// The own account of the engine at `at` answers the read in progress.
     fn account(app: &mut App, at: usize, answer: Result<Value, String>) {
@@ -13463,7 +13693,7 @@ mod tests {
     fn enter_during_the_sign_in_read_holds_the_message_then_sends_it_by_itself() {
         let (mut app, _dir) = held_message();
         assert_eq!(app.editor.text(), "[Image #1] salut");
-        assert_eq!(app.images.len(), 1);
+        assert_eq!(app.editor.images().len(), 1);
         assert!(!app.busy && app.transcript.items.is_empty());
         app.prepare_ahead();
         for method in ["harness_start", "harness_resume", "harness_prepare"] {
@@ -13483,7 +13713,7 @@ mod tests {
         assert_eq!(started.len(), 1);
         assert_eq!(started[0]["instance"], Value::Null);
         assert_eq!(started[0]["images"].as_array().map(Vec::len), Some(1));
-        assert!(app.editor.is_empty() && app.images.is_empty());
+        assert!(app.editor.is_empty() && app.editor.images().is_empty());
         assert!(app.busy && app.flash_text().is_none());
     }
 
@@ -13528,7 +13758,7 @@ mod tests {
         std::fs::write(&other, b"png").unwrap();
         app.update(Msg::Term(Event::Paste(other.display().to_string())));
         // Same text with the image's marker removed again: only the images differ.
-        assert_eq!(app.images.len(), 2);
+        assert_eq!(app.editor.images().len(), 2);
         app.editor.set("[Image #1] salut".into());
         account(&mut app, 2, Ok(json!({ "connected": false })));
         assert!(calls_of(&app, "harness_start").is_empty());
@@ -13891,7 +14121,7 @@ mod tests {
         ));
         // The session opened, the draft held by Enter resumes it by itself, with its image.
         assert_eq!(app.task.as_deref(), Some("desk-own"));
-        assert_eq!((app.editor.text(), app.images.len()), ("", 0));
+        assert_eq!((app.editor.text(), app.editor.images().len()), ("", 0));
         let resumed = calls_of(&app, "harness_resume");
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0]["images"].as_array().map(Vec::len), Some(1));
@@ -13907,7 +14137,10 @@ mod tests {
         app.command("new");
         assert!(app.task.is_none());
         assert_eq!(calls_of(&app, "harness_close")[0]["taskId"], "desk-own");
-        assert_eq!((app.editor.text(), app.images.len()), ("[Image #1] ", 1));
+        assert_eq!(
+            (app.editor.text(), app.editor.images().len()),
+            ("[Image #1] ", 1)
+        );
         // A journal that cannot be read ends the wait.
         let mut unread = claude_app();
         unread.settings.resume = Some(Resume::Last { all: false });
@@ -14002,6 +14235,7 @@ mod tests {
         app.past = Some(Past {
             id: "desk-past".into(),
             coordinator: None,
+            origin: None,
             engine: "claude".into(),
             engine_named: true,
             instance: None,
@@ -16137,6 +16371,81 @@ mod tests {
     }
 
     #[test]
+    fn resume_switches_between_the_list_and_the_fork_tree() {
+        let mut app = resume_screen();
+        let created = json!([
+            { "kind": "task.created", "taskId": "desk-fork", "tsMs": 20,
+              "payload": { "repo": "/projets/demo", "engine": "codex",
+                           "forkedFrom": { "task": "desk-source", "turn": 4 } } },
+            { "kind": "task.created", "taskId": "desk-orphan", "tsMs": 15,
+              "payload": { "repo": "/projets/demo", "engine": "codex",
+                           "forkedFrom": { "task": "desk-deleted", "turn": 2 } } },
+            { "kind": "task.created", "taskId": "desk-source", "tsMs": 10,
+              "payload": { "repo": "/projets/demo", "engine": "codex" } },
+        ]);
+        app.all_sessions = sessions::read(&created, &json!([]));
+        app.refresh_session_picker();
+        assert_eq!(picker_of(&app).choices[0].id, "desk-fork");
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let picker = picker_of(&app);
+        assert_eq!(picker.chosen().unwrap().id, "desk-fork");
+        let rows: Vec<_> = picker
+            .choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.tree_depth))
+            .collect();
+        assert_eq!(
+            rows,
+            [("desk-orphan", 0), ("desk-source", 0), ("desk-fork", 1)]
+        );
+        assert_eq!(
+            app.sessions
+                .iter()
+                .find(|past| past.id == "desk-fork")
+                .unwrap()
+                .origin
+                .as_ref()
+                .unwrap()
+                .turn,
+            Some(4)
+        );
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert_eq!(picker_of(&app).choices[0].id, "desk-fork");
+    }
+
+    #[test]
+    fn deletion_of_the_open_session_checks_the_turn_and_waits_for_the_daemon() {
+        let mut app = app();
+        let task = running(&mut app);
+        send_text(&mut app, "/supprimer");
+        assert!(app.flash_text().unwrap().contains("fin du tour"));
+        assert!(calls_of(&app, "harness_delete").is_empty());
+
+        idle(&mut app, &task);
+        crate::i18n::with(Lang::En, || {
+            send_text(&mut app, "/delete");
+            let Some(Dialog::Confirm { title, .. }) = &app.dialog else {
+                panic!("no deletion confirmation");
+            };
+            assert_eq!(*title, "Delete this session?");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(calls_of(&app, "harness_delete").is_empty());
+        });
+
+        send_text(&mut app, "/supprimer");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_delete"), [json!({"taskId": task})]);
+        assert_eq!(app.task.as_ref(), Some(&task));
+        send_text(&mut app, "brouillon pendant la suppression");
+        assert_eq!(app.editor.text(), "brouillon pendant la suppression");
+        assert!(calls_of(&app, "harness_send").is_empty());
+        app.update(Msg::Reply(Call::SessionDeleted(task), Ok(Value::Null)));
+        assert!(app.task.is_none() && app.transcript.items.is_empty());
+        assert_eq!(app.editor.text(), "brouillon pendant la suppression");
+        assert_eq!(app.toast_text(), Some("session supprimée"));
+    }
+
+    #[test]
     fn deleting_a_session_from_resume_asks_first_then_calls_harness_delete() {
         let mut app = resume_screen();
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
@@ -16251,7 +16560,7 @@ mod tests {
         let pasted = app.editor.text().to_owned();
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!((app.editor.text(), app.editor.cursor()), ("avant", 5));
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert!(app.editor.is_empty());
         press(
@@ -16263,21 +16572,22 @@ mod tests {
         press(&mut app, KeyCode::Char('z'), KeyModifiers::ALT);
         assert_eq!(app.editor.text(), pasted);
         assert_eq!(app.editor.cursor(), pasted.len());
-        assert_eq!(app.images, [Image::Path(image)]);
+        assert_eq!(app.editor.images(), [Image::Path(image)]);
     }
 
     #[test]
     fn cut_and_yank_keep_an_attachment_and_leave_the_next_line_alone() {
         let mut app = app();
-        app.editor.set("voir [Image #1] ici\nsuite".into());
+        app.editor.set("voir  ici\nsuite".into());
         app.editor.place(5);
-        app.images = vec![Image::Png(vec![1].into())];
+        app.editor.insert_image(Image::Png(vec![1].into()));
+        app.editor.place(5);
         press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "voir \nsuite");
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "voir [Image #1] ici\nsuite");
-        assert_eq!(app.images, [Image::Png(vec![1].into())]);
+        assert_eq!(app.editor.images(), [Image::Png(vec![1].into())]);
     }
 
     #[test]
@@ -16312,17 +16622,25 @@ mod tests {
     #[test]
     fn the_external_editor_keeps_remaining_images_and_preserves_a_failed_draft() {
         let mut app = app();
-        app.editor.set("voir [Image #1] [Image #2]".into());
-        app.images = vec![Image::Png(vec![1].into()), Image::Png(vec![2].into())];
-        app.edited_externally(Err("échec".into()));
+        app.editor.set("voir ".into());
+        app.editor.insert_image(Image::Png(vec![1].into()));
+        app.editor.insert(' ');
+        app.editor.insert_image(Image::Png(vec![2].into()));
+        app.edited_externally(Err("échec".into()), Vec::new());
         assert_eq!(app.editor.text(), "voir [Image #1] [Image #2]");
         assert_eq!(app.flash.as_ref().unwrap().0, "échec");
-        app.edited_externally(Ok("reste [Image #2]".into()));
-        assert_eq!(app.editor.text(), "reste [Image #1]");
-        assert_eq!(app.images, [Image::Png(vec![2].into())]);
+        let (_, tags) = app.external_draft();
+        let tag = &tags
+            .iter()
+            .find(|(_, image)| *image == Image::Png(vec![2].into()))
+            .unwrap()
+            .0;
+        app.edited_externally(Ok(format!("reste [Image #2] {tag}")), tags);
+        assert_eq!(app.editor.text(), "reste [Image #2] [Image #1]");
+        assert_eq!(app.editor.images(), [Image::Png(vec![2].into())]);
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "voir [Image #1] [Image #2]");
-        assert_eq!(app.images.len(), 2);
+        assert_eq!(app.editor.images().len(), 2);
     }
 
     #[test]
@@ -16349,7 +16667,7 @@ mod tests {
         app.clipboard_read = Some(1);
         app.update(Msg::Clipboard(1, Some(paste::Clipboard::Png(png.clone()))));
         assert_eq!(app.editor.text(), "voir [Image #1] fin");
-        let message = outgoing(&app, app.editor.text());
+        let message = app.outgoing();
         let expected = format!("data:image/png;base64,{}", paste::base64(&png));
         assert_eq!(
             app.message(&message).unwrap()["images"][0]["content"],
@@ -16360,7 +16678,7 @@ mod tests {
         press(&mut app, KeyCode::Left, KeyModifiers::NONE);
         press(&mut app, KeyCode::Right, KeyModifiers::NONE);
         app.update(Msg::Clipboard(2, Some(paste::Clipboard::Png(png))));
-        assert_eq!(app.images.len(), 1);
+        assert_eq!(app.editor.images().len(), 1);
         app.clipboard_read = Some(3);
         app.update(Msg::Clipboard(3, None));
         assert!(app.flash.as_ref().unwrap().0.contains("colle le chemin"));
@@ -16379,20 +16697,17 @@ mod tests {
         assert_eq!(app.editor.text(), "[Image #1] et [Image #2] ");
         // The image goes in `images`, as the harness gives it to the model; nothing is
         // joined as a file.
-        let message = app
-            .message(&outgoing(&app, "seulement [Image #2]"))
-            .unwrap();
+        app.editor.home();
+        app.editor.delete();
+        app.editor.number_images();
+        let message = app.message(&app.outgoing()).unwrap();
         assert_eq!(
             message["images"],
-            json!([{ "name": "image-2.jpg", "content": "data:image/jpeg;base64,anBn" }])
+            json!([{ "name": "image-1.jpg", "content": "data:image/jpeg;base64,anBn" }])
         );
         assert_eq!(message["attachments"], json!([]));
-        assert_eq!(
-            app.message(&outgoing(&app, "rien")).unwrap().get("images"),
-            None
-        );
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.images.is_empty() && app.busy);
+        assert!(app.editor.images().is_empty() && app.busy);
         // A file gone since the paste: the message stays, with what went wrong.
         app.busy = false;
         app.update(Msg::Term(Event::Paste(first.display().to_string())));
@@ -16513,8 +16828,8 @@ mod tests {
         let wide = dir.path().join("wide.png");
         image::RgbImage::new(3180, 8).save(&wide).unwrap();
         let mut app = app();
-        app.images = vec![Image::Path(wide)];
-        let message = app.message(&outgoing(&app, "voir [Image #1]")).unwrap();
+        app.editor.insert_image(Image::Path(wide));
+        let message = app.message(&app.outgoing()).unwrap();
         let image = &message["images"][0];
         assert_eq!(image["name"], "image-1.jpg");
         let content = image["content"].as_str().unwrap();
@@ -16533,24 +16848,26 @@ mod tests {
         let big = dir.path().join("big.png");
         std::fs::write(&big, vec![0u8; 3_760_000]).unwrap();
         let mut app = app();
-        app.images = vec![Image::Path(screenshot), Image::Path(big)];
-        assert!(app.message(&outgoing(&app, "voir [Image #1]")).is_ok());
-        let error = app.message(&outgoing(&app, "voir [Image #2]")).unwrap_err();
+        app.editor.insert_image(Image::Path(screenshot));
+        assert!(app.message(&app.outgoing()).is_ok());
+        app.editor.insert_image(Image::Path(big));
+        let error = app.message(&app.outgoing()).unwrap_err();
         assert_eq!(
             error,
             "l’image #2 fait 3,76 Mo : le harness en prend 3,75 Mo au plus"
         );
         assert_eq!(
-            i18n::with(Lang::En, || app.message(&outgoing(&app, "voir [Image #2]"))).unwrap_err(),
+            i18n::with(Lang::En, || app.message(&app.outgoing())).unwrap_err(),
             "image #2 is 3.76 MB: the harness takes 3.75 MB at most"
         );
         let small = dir.path().join("small.png");
         std::fs::write(&small, b"png").unwrap();
-        app.images = vec![Image::Path(small); attachment::MAX_IMAGES + 1];
-        let text: String = (1..=attachment::MAX_IMAGES + 1)
-            .map(|n| format!("[Image #{n}] "))
-            .collect();
-        let error = i18n::with(Lang::En, || app.message(&outgoing(&app, &text))).unwrap_err();
+        app.editor.take();
+        for _ in 0..=attachment::MAX_IMAGES {
+            app.editor.insert_image(Image::Path(small.clone()));
+            app.editor.insert(' ');
+        }
+        let error = i18n::with(Lang::En, || app.message(&app.outgoing())).unwrap_err();
         assert_eq!(
             error,
             "11 images in one message: the harness takes 10 at most"
@@ -16807,7 +17124,13 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.speed_name(), Some("Rapide"));
-        let params = |app: &App| app.message(&outgoing(app, "bonjour")).unwrap();
+        let params = |app: &App| {
+            app.message(&Outgoing {
+                text: "bonjour".into(),
+                ..Outgoing::default()
+            })
+            .unwrap()
+        };
         assert_eq!(params(&app)["fast"], "priority");
         assert_eq!(params(&app)["effort"], "high");
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
@@ -16967,14 +17290,14 @@ mod tests {
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] [Image #2] ");
         assert_eq!(
-            app.images,
+            app.editor.images(),
             [Image::Path(paths[0].clone()), Image::Path(paths[1].clone())]
         );
         // The first one goes: the second is #1 now, with its own image.
         press(&mut app, KeyCode::Home, KeyModifiers::NONE);
         press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, [Image::Path(paths[1].clone())]);
+        assert_eq!(app.editor.images(), [Image::Path(paths[1].clone())]);
     }
 
     #[test]
@@ -17070,12 +17393,62 @@ mod tests {
     /// A turn stopped with Esc, then `/new` before the harness says the old task is idle:
     /// the new session's message goes at once instead of waiting in line forever.
     #[test]
+    fn goal_commands_use_the_harness_and_ignore_an_earlier_state() {
+        let mut app = app();
+        send_text(&mut app, "/goal");
+        assert!(app.flash_text().unwrap().contains("runtime.goal"));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        app.status = json!({ "goalProtocol": 1 });
+        app.task = Some("desk-test".into());
+        crate::i18n::with(Lang::En, || {
+            send_text(&mut app, "/objectif compléter le test");
+            assert_eq!(
+                calls_of(&app, "harness_goal_set"),
+                [json!({
+                    "taskId": "desk-test", "objective": "compléter le test"
+                })]
+            );
+            app.update(Msg::Reply(
+                Call::Goal("desk-test".into(), app.goal_asked),
+                Ok(json!({ "objective": "compléter le test", "status": "active" })),
+            ));
+            assert_eq!(app.goal_summary(), Some(("compléter le test", "active")));
+        });
+        for (command, action, state) in [
+            ("pause", "pause", "paused"),
+            ("reprendre", "resume", "active"),
+            ("effacer", "clear", "cleared"),
+        ] {
+            let stale = app.goal_asked;
+            send_text(&mut app, &format!("/objectif {command}"));
+            let calls = calls_of(&app, "harness_goal_control");
+            assert_eq!(
+                calls.last(),
+                Some(&json!({ "taskId": "desk-test", "action": action }))
+            );
+            let active = app.goal_asked;
+            app.update(Msg::Reply(
+                Call::Goal("desk-test".into(), active),
+                Ok(json!({ "objective": "compléter le test", "status": state })),
+            ));
+            app.update(Msg::Reply(
+                Call::Goal("desk-test".into(), stale),
+                Ok(json!({})),
+            ));
+            assert_eq!(app.goal["status"], state);
+        }
+        send_text(&mut app, "/objectif");
+        assert!(calls_of(&app, "harness_goal_get").len() >= 4);
+        assert!(app.goal_summary().is_none());
+    }
+
+    #[test]
     fn a_new_session_after_a_stop_sends_at_once() {
         let mut app = app();
-        running(&mut app);
+        let old = running(&mut app);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.halting);
-        app.editor.set("/new".into());
+        app.editor.set("/nouveau".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         type_text(&mut app, "bonjour");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -17084,6 +17457,10 @@ mod tests {
             "the message waits in line"
         );
         assert_eq!(users(&app), ["bonjour"]);
+        let new = app.task.clone();
+        idle(&mut app, &old);
+        assert_eq!(app.task, new);
+        assert!(app.busy && !app.halting && app.queued.is_empty());
     }
 
     #[test]
@@ -17233,12 +17610,30 @@ mod tests {
 
     /// Pasted through SSH, the path of a screenshot names a file of the other computer.
     #[test]
+    fn a_literal_image_marker_cannot_attach_the_file_in_the_same_paste() {
+        let directory = tempfile::tempdir().unwrap();
+        let screenshot = directory.path().join("screenshot.png");
+        std::fs::write(&screenshot, b"fixture").unwrap();
+        let mut app = app();
+        let pasted = format!("compare [Image #1] et {}", screenshot.display());
+        app.update(Msg::Term(Event::Paste(pasted)));
+        assert_eq!(app.editor.text(), "compare [Image #1] et [Image #1] ");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let starts = calls_of(&app, "harness_start");
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0]["images"],
+            json!([{ "name": "image-1.png", "content": "data:image/png;base64,Zml4dHVyZQ==" }])
+        );
+    }
+
+    #[test]
     fn a_pasted_image_path_absent_from_this_machine_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("ScreenClip").join("{72C9}.png");
         let mut app = app();
         app.update(Msg::Term(Event::Paste(absent.display().to_string())));
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         assert_eq!(app.editor.text(), absent.display().to_string());
         assert!(app
             .flash_text()
@@ -17259,15 +17654,15 @@ mod tests {
         app.update(Msg::Term(Event::Paste(shot.display().to_string())));
         type_text(&mut app, "regarde");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.editor.is_empty() && app.images.is_empty() && app.busy);
+        assert!(app.editor.is_empty() && app.editor.images().is_empty() && app.busy);
         app.update(Msg::Reply(
             Call::Start,
             Err("images[0] refusée : 4000x10 px, au-delà de 3000 px".into()),
         ));
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [Image::Path(shot.clone())]);
+        assert_eq!(app.editor.images(), [Image::Path(shot.clone())]);
         // Sent again, it carries its image, not a bare marker.
-        let message = app.message(&outgoing(&app, app.editor.text())).unwrap();
+        let message = app.message(&app.outgoing()).unwrap();
         assert!(message["images"][0]["content"]
             .as_str()
             .unwrap()
@@ -17286,7 +17681,7 @@ mod tests {
                 "error": "OpenCode ne prend pas d’image jointe à un message" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [Image::Path(shot)]);
+        assert_eq!(app.editor.images(), [Image::Path(shot)]);
     }
 
     #[test]
@@ -17304,21 +17699,22 @@ mod tests {
         type_text(&mut app, "b");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.queued.len(), 1);
-        assert_eq!(app.queued[0].images, [Image::Path(two.clone())]);
+        assert_eq!(app.queued[0].images[0].image, Image::Path(two.clone()));
         // A is refused: both come back, each with its own image.
         app.update(Msg::Reply(Call::Start, Err("refusée".into())));
         assert!(app.queued.is_empty());
         assert_eq!(app.editor.text(), "[Image #1] a\n[Image #2] b");
         assert_eq!(
-            app.images,
+            app.editor.images(),
             [Image::Path(one.clone()), Image::Path(two.clone())]
         );
         // B alone, as the user keeps it: its image is the second, never A's.
-        app.editor.set("[Image #2] b".into());
-        app.number_images();
+        app.editor.select_between(0, "[Image #1] a\n".len());
+        assert!(app.editor.delete_selection());
+        app.editor.number_images();
         assert_eq!(app.editor.text(), "[Image #1] b");
-        assert_eq!(app.images, [Image::Path(two.clone())]);
-        let message = app.message(&outgoing(&app, "[Image #1] b")).unwrap();
+        assert_eq!(app.editor.images(), [Image::Path(two.clone())]);
+        let message = app.message(&app.outgoing()).unwrap();
         assert_eq!(
             message["images"],
             json!([{ "name": "image-1.png", "content": "data:image/png;base64,dHdv" }])
@@ -17360,7 +17756,7 @@ mod tests {
                 "error": "budget de la tâche épuisé" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [Image::Path(shot)]);
+        assert_eq!(app.editor.images(), [Image::Path(shot)]);
         // Once the model answered, an error later in the turn leaves the input alone.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pushed(
@@ -17371,22 +17767,19 @@ mod tests {
             &mut app,
             json!({ "type": "status", "taskId": task, "state": "idle", "error": "coupé" }),
         );
-        assert!(app.editor.is_empty() && app.images.is_empty());
+        assert!(app.editor.is_empty() && app.editor.images().is_empty());
     }
 
     #[test]
-    fn a_recalled_message_naming_an_image_it_lost_is_not_sent_bare() {
+    fn a_typed_image_marker_remains_ordinary_text() {
         let mut app = app();
-        app.editor.set("voir [Image #1]".into());
-        let error = app.message(&outgoing(&app, app.editor.text())).unwrap_err();
-        assert_eq!(
-            error,
-            "[Image #1] n’a plus d’image jointe : colle-la à nouveau, ou retire-la"
-        );
+        type_text(&mut app, "voir [Image #1]");
+        assert_eq!(app.editor.text(), "voir [Image #1]");
+        assert_eq!(app.editor.image_ranges().count(), 0);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!app.busy);
-        // Its marker, with no image, is #0 from the first key on.
-        assert_eq!(app.editor.text(), "voir [Image #0]");
+        let starts = calls_of(&app, "harness_start");
+        assert_eq!(starts[0]["consigne"], "voir [Image #1]");
+        assert!(starts[0]["images"].is_null());
     }
 
     #[test]
@@ -17403,20 +17796,20 @@ mod tests {
         assert!(app.busy);
         // Recalled from the history (without its image), queued, taken back with up.
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "[Image #0] voir");
+        assert_eq!(app.editor.text(), "[Image #1] voir");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.queued.len(), 1);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "[Image #0] voir");
+        assert_eq!(app.editor.text(), "[Image #1] voir");
         // A new paste is #1, alone with its image.
         app.editor.end();
         app.update(Msg::Term(Event::Paste(later.display().to_string())));
-        assert_eq!(app.editor.text(), "[Image #0] voir[Image #1] ");
-        assert_eq!(app.images, [Image::Path(later.clone())]);
-        assert!(app
-            .message(&outgoing(&app, app.editor.text()))
-            .unwrap_err()
-            .starts_with("[Image #0] n’a plus d’image jointe"));
+        assert_eq!(app.editor.text(), "[Image #1] voir[Image #1] ");
+        assert_eq!(app.editor.images(), [Image::Path(later.clone())]);
+        assert_eq!(
+            app.message(&app.outgoing()).unwrap()["images"],
+            json!([{ "name": "image-1.png", "content": "data:image/png;base64,bGF0ZXI=" }])
+        );
     }
 
     #[test]
@@ -17529,18 +17922,22 @@ mod tests {
         // Another session, later: the messages are there.
         let mut app = app();
         app.history = super::super::history::History::open(Some(path));
-        app.editor.set("voir [Image #1]".into());
-        app.images = vec![Image::Path(PathBuf::from("privee.png"))];
+        app.editor.set("voir ".into());
+        app.editor
+            .insert_image(Image::Path(PathBuf::from("privee.png")));
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "deux");
         // The draft's image never goes with a recalled message.
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "un");
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "voir [Image #1]");
-        assert_eq!(app.images, [Image::Path(PathBuf::from("privee.png"))]);
+        assert_eq!(
+            app.editor.images(),
+            [Image::Path(PathBuf::from("privee.png"))]
+        );
     }
 
     /// `@` at the start of a word lists the files and folders of the session's folder; the
@@ -17645,6 +18042,33 @@ mod tests {
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "@docs/src/app.rs ");
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn dismissed_mentions_reopen_with_the_current_word() {
+        for (marker, kind, expected) in [
+            ("@", PickerKind::File, "Files & folders"),
+            ("$", PickerKind::Skill, "Skills & agents"),
+        ] {
+            i18n::with(Lang::En, || {
+                let mut app = app();
+                type_text(&mut app, marker);
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert!(app.dialog.is_none());
+                type_text(&mut app, "re");
+                let picker = picker_of(&app);
+                assert_eq!((picker.kind, picker.filter.as_str()), (kind, "re"));
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+                let picker = picker_of(&app);
+                assert_eq!((picker.title, picker.filter.as_str()), (expected, "re"));
+                app.dialog = None;
+                app.editor.set("user@example.test".into());
+                press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+                assert!(app.dialog.is_none());
+                assert_eq!(app.editor.text(), "user@example.test");
+            });
+        }
     }
 
     #[test]
@@ -19668,10 +20092,14 @@ mod tests {
             "rétablir",
             "compact",
             "compacter",
+            "clear",
+            "exit",
+            "models",
             "rename",
             "renommer",
             "resume",
             "reprendre",
+            "sessions",
             "sidebar",
             "panneau",
             "theme",
@@ -20341,9 +20769,9 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(app.editor.text(), "lis $codex-review $");
         // Inside a word, a `$` is only a `$`.
-        type_text(&mut app, "x$");
+        type_text(&mut app, " x$");
         assert!(app.dialog.is_none());
-        assert_eq!(app.editor.text(), "lis $codex-review $x$");
+        assert_eq!(app.editor.text(), "lis $codex-review $ x$");
         // From the palette, the name goes at the cursor.
         app.editor.set("/skills".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);

@@ -113,7 +113,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         // on it, and no cell keeps the terminal's background.
         frame.render_widget(Block::new().style(theme::on_canvas(TEXT)), area);
         modal::take_close();
+        modal::take_bounds();
         draw_screen(frame, app, area);
+        app.drawn.borrow_mut().dialog = modal::take_bounds().map(|rect| Area {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        });
         app.drawn.borrow_mut().close = modal::take_close().map(|close| Area {
             x: close.x,
             y: close.y,
@@ -774,6 +781,7 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker, keys: &Keys, quick: boo
         height,
         ..input
     };
+    modal::remember_bounds(area);
     frame.render_widget(Clear, area);
     let mut all = vec![top];
     all.extend(lines);
@@ -908,7 +916,7 @@ fn file_row(
     } else {
         theme::on_surface(STRONG)
     };
-    let letters = files::fuzzy(path, &picker.filter, &picker.file_folder)
+    let letters = files::matches_path(path, &picker.filter, &picker.file_folder)
         .map_or_else(Vec::new, |matched| matched.letters);
     let mut spans = Vec::new();
     let mut start = 0;
@@ -1085,6 +1093,28 @@ pub(super) fn card_input(input: &Value) -> (String, &str) {
         }
         _ => {}
     }
+    if let Some(words) = input["argv"]
+        .as_array()
+        .filter(|words| !words.is_empty() && words.iter().all(Value::is_string))
+    {
+        let command = words
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|word| {
+                if !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:=+,@%".contains(&byte))
+                {
+                    word.to_owned()
+                } else {
+                    format!("'{}'", word.replace('\'', "'\\''"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return (command, "sh");
+    }
     match input.is_null() {
         true => (String::new(), ""),
         false => (input.to_string(), ""),
@@ -1146,6 +1176,20 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
             trf!("┆ … {left} more line(s)", "┆ … {left} ligne(s) de plus"),
             theme::on_surface(FAINT),
         ));
+    }
+    if card["input"]["argv"].is_array() {
+        for (field, label) in [
+            ("cwd", tr!("Directory", "Dossier")),
+            ("reason", tr!("Reason", "Motif")),
+        ] {
+            if let Some(value) = card["input"][field]
+                .as_str()
+                .filter(|value| !value.is_empty())
+            {
+                let detail = trf!("{label}: {value}", "{label} : {value}");
+                lines.extend(card_code(&detail, "", room));
+            }
+        }
     }
     if let Some(taint) = card["taint"].as_str() {
         lines.push(Line::styled(taint.to_owned(), theme::on_surface(RED)));
@@ -2789,6 +2833,15 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         pair(tr!("Place", "Lieu"), place, room, place_color),
         pair(tr!("State", "État"), state, room, state_color),
     ]);
+    if let Some((objective, state)) = app.goal_summary() {
+        lines.push(pair(tr!("Goal", "Objectif"), state, room, BLUE));
+        lines.extend(
+            wrap(objective, room)
+                .into_iter()
+                .take(3)
+                .map(|line| Line::styled(line, theme::fg(TEXT))),
+        );
+    }
     lines.push(Line::default());
     lines.extend(context_lines(app));
     // The engine's last rate limit, under the context: the account's quota windows, the one
@@ -3032,12 +3085,17 @@ fn state_hints(app: &App) -> Vec<Hint> {
     let close = tr!("close", "fermer");
     let choose = tr!("choose", "choisir");
     match &app.dialog {
-        Some(Dialog::Picker(picker)) if picker.inline => hints.extend([
-            nav(tr!("move", "déplacer")),
-            key(KeyAction::Complete, tr!("complete", "compléter")),
-            key(KeyAction::Submit, choose),
-            key(KeyAction::Cancel, close),
-        ]),
+        Some(Dialog::Picker(picker)) if picker.inline => {
+            hints.extend([
+                nav(tr!("move", "déplacer")),
+                key(KeyAction::Complete, tr!("complete", "compléter")),
+                key(KeyAction::Submit, choose),
+                key(KeyAction::Cancel, close),
+            ]);
+            if matches!(picker.kind, PickerKind::File | PickerKind::Skill) {
+                hints.push(key(KeyAction::ReopenMention, tr!("reopen", "rouvrir")));
+            }
+        }
         // A quick list says its keys here only, as Grok's (none on its rules).
         Some(Dialog::Picker(picker)) => {
             hints.extend([nav(tr!("move", "déplacer")), key(KeyAction::Submit, choose)]);
@@ -3433,6 +3491,14 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
                     tr!("Resume a session", "Reprendre une session"),
                     theme::bold(TEXT),
                 ),
+                Span::styled(
+                    if picker.session_tree {
+                        tr!(" · Fork tree", " · Arbre des bifurcations")
+                    } else {
+                        ""
+                    },
+                    theme::fg(HINT),
+                ),
             ]),
             Line::default(),
             Line::from(filters),
@@ -3519,7 +3585,13 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
                 true => past.created_ms,
                 false => past.at_ms,
             });
-            let when = sessions::ago(at_ms, now);
+            let mut when = sessions::ago(at_ms, now);
+            if picker.session_tree {
+                if let Some(turn) = past.and_then(|past| past.origin.as_ref()?.turn) {
+                    let origin = trf!("turn {turn}", "tour {turn}");
+                    when = format!("{origin} · {when}");
+                }
+            }
             let folder = match app.sessions_all {
                 true => choice.hint.clone(),
                 false => String::new(),
@@ -3535,11 +3607,19 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             };
             let folder_room = width(&folder).min(room / 3);
             let folder = truncate(&folder, folder_room);
-            let title_room = room.saturating_sub(width(&when) + folder_room + 11);
+            let prefix = match choice.tree_depth {
+                0 => String::new(),
+                depth => format!(
+                    "{}└ ",
+                    "  ".repeat(depth.saturating_sub(1).min(room / 8).min(5))
+                ),
+            };
+            let title_room = room.saturating_sub(width(&when) + folder_room + 11 + width(&prefix));
             let title = truncate(&choice.label, title_room);
-            let used = 3 + width(&title) + 5 + width(&when) + width(&folder) + 1;
+            let used = 3 + width(&prefix) + width(&title) + 5 + width(&when) + width(&folder) + 1;
             let mut row = vec![
                 Span::styled(if selected { " ❯ " } else { "   " }, main),
+                Span::styled(prefix, aside),
                 Span::styled(title, main),
                 Span::styled("  ·  ", theme::fg(FAINT).bg(bg)),
                 Span::styled(when, aside),
@@ -3631,6 +3711,7 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         bar(&keys, keys_room),
     ];
     let mut kept = Vec::new();
+    kept.push((KeyAction::SessionTree, tr!("fork tree", "bifurcations")));
     if can_archive {
         kept.extend([
             (

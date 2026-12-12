@@ -333,6 +333,10 @@ Use Auto for day-to-day work. A session works in the folder it opens on; on Linu
 specific SSH command when the harness shows its card. Use `orcli --placement worktree` for
 changes that should live in an isolated Git worktree. Continue with `orcli -c`. If more than one session matches the project, pick it with
 `/resume` in the terminal. Use `--yolo` in a disposable container or VM without host credentials.
+The aliases `/clear`, `/exit`, `/sessions` and `/models` run `/new`, `/quit`, `/resume` and `/model`,
+respectively.
+Use `/delete` to remove the open session, or Ctrl+X on a past session in `/resume`. Both ask for
+confirmation before removing the conversation and its isolated worktree.
 
 ### Pin a project's orchestration package
 

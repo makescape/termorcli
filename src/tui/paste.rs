@@ -14,6 +14,12 @@ pub enum Image {
     Png(std::sync::Arc<[u8]>),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct JoinedImage {
+    pub range: Range<usize>,
+    pub image: Image,
+}
+
 pub enum Clipboard {
     Png(Vec<u8>),
     Text(String),
@@ -429,46 +435,23 @@ pub fn may_name_image(text: &str) -> bool {
 /// The paste as it goes into the message: each word naming an image file becomes
 /// `[Image #N]`, numbered after `first`, and each other file reference its plain path.
 /// Returns the text and the images in their order.
-pub fn resolve(text: &str, first: usize) -> (String, Vec<PathBuf>) {
+pub fn resolve(text: &str, first: usize) -> (String, Vec<JoinedImage>) {
     resolve_words(text, first, false)
 }
 
 /// The images that `text` names, made `[Image #N]`; every other word is left as it is.
 /// For what was typed, or pasted in pieces the terminal did not mark as a paste.
-pub fn resolve_images(text: &str, first: usize) -> (String, Vec<PathBuf>) {
+pub fn resolve_images(text: &str, first: usize) -> (String, Vec<JoinedImage>) {
     resolve_words(text, first, true)
 }
 
-/// Stands for the space of a placeholder while a paste is split into words.
-const KEPT_SPACE: char = '\u{E000}';
-
-fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<PathBuf>) {
+fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<JoinedImage>) {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut images = Vec::new();
     let mut out = String::with_capacity(text.len());
-    // The space inside `[Image #N]` is not between two words.
-    let mut protected = text.clone();
-    for (range, _) in placeholders(&text).into_iter().rev() {
-        let inside = text[range.clone()].replace(' ', &KEPT_SPACE.to_string());
-        protected.replace_range(range, &inside);
-    }
-    for (space, word) in words(&protected) {
-        let word = word.replace(KEPT_SPACE, " ");
+    for (space, word) in words(&text) {
         if space || (images_only && !may_name_image(&word)) {
             out.push_str(&word);
-            continue;
-        }
-        // `[Image #1]C:\b.png`: a path pasted right after a placeholder is a word of its own.
-        let mut rest = word.as_str();
-        while let Some((range, _)) = placeholders(rest).first().filter(|(r, _)| r.start == 0) {
-            out.push_str(&rest[..range.end]);
-            rest = &rest[range.end..];
-            if !rest.is_empty() {
-                out.push(' ');
-            }
-        }
-        let word = rest.to_owned();
-        if word.is_empty() {
             continue;
         }
         let unescaped = if cfg!(windows) {
@@ -479,8 +462,12 @@ fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<Pa
         let found = path_of(&unescaped).filter(|path| path.exists());
         match found {
             Some(path) if path.is_file() && image_type(&path).is_some() => {
-                images.push(path);
-                out.push_str(&format!("[Image #{}]", first + images.len()));
+                let start = out.len();
+                out.push_str(&format!("[Image #{}]", first + images.len() + 1));
+                images.push(JoinedImage {
+                    range: start..out.len(),
+                    image: Image::Path(path),
+                });
             }
             Some(path) if !images_only => out.push_str(&path.display().to_string()),
             _ => out.push_str(&word),
@@ -716,7 +703,13 @@ mod tests {
                 note.display()
             )
         );
-        assert_eq!(images, [image]);
+        assert_eq!(
+            images,
+            [JoinedImage {
+                range: 0..10,
+                image: Image::Path(image),
+            }]
+        );
         // A path that names nothing stays as it was pasted.
         assert_eq!(resolve("C:\\nulle\\part.png", 0).0, "C:\\nulle\\part.png");
     }
@@ -743,13 +736,19 @@ mod tests {
     }
 
     #[test]
-    fn a_path_glued_to_a_placeholder_is_read_apart() {
+    fn a_literal_placeholder_does_not_create_an_image_range() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("b.png");
         std::fs::write(&image, b"png").unwrap();
-        let (text, images) = resolve_images(&format!("[Image #1]{}", image.display()), 1);
+        let (text, images) = resolve_images(&format!("[Image #1] {}", image.display()), 1);
         assert_eq!(text, "[Image #1] [Image #2]");
-        assert_eq!(images, [image]);
+        assert_eq!(
+            images,
+            [JoinedImage {
+                range: 11..21,
+                image: Image::Path(image)
+            }]
+        );
     }
 
     #[test]

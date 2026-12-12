@@ -435,10 +435,11 @@ fn pump(
     while !app.quit {
         if let Some(command) = app.external_editor.take() {
             tab.restore();
+            let (draft, images) = app.external_draft();
             let result = in_terminal(terminal, pause, enhanced, mouse, || {
-                editor::edit_externally(&command, &app.editor.expanded())
+                editor::edit_externally(&command, &draft)
             })?;
-            app.edited_externally(result);
+            app.edited_externally(result, images);
             redraw = true;
         }
         if let (Some(engine), Some(harness)) = (app.external_login.take(), harness) {
@@ -1574,7 +1575,7 @@ mod tests {
         type_text(&mut app, "ok");
         assert_eq!(app.editor.text(), "[Image #1] puis [Image #2] ok");
         assert_eq!(
-            app.images,
+            app.editor.images(),
             [paste::Image::Path(image.clone()), paste::Image::Path(image)]
         );
         // A path that names no file stays text.
@@ -2208,6 +2209,31 @@ mod tests {
     }
 
     #[test]
+    fn clicking_outside_a_list_dismisses_it_and_consumes_the_click() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        type_text(&mut app, "/help");
+        press(&mut app, KeyCode::Enter);
+        let (left, row) = find(&mut app, "[✗]");
+        click(&mut app, left - 1, row);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Help(_))));
+        click(&mut app, 0, 0);
+        assert!(app.dialog.is_none());
+        assert!(app.editor.is_empty());
+
+        frame(&mut app, 100, 30);
+        let (area, _) = app.drawn.borrow().toolbar[0];
+        type_text(&mut app, "/lang");
+        press(&mut app, KeyCode::Enter);
+        frame(&mut app, 100, 30);
+        assert!(app.dialog.is_some());
+        click(&mut app, area.x, area.y);
+        assert!(app.dialog.is_none());
+        assert_eq!(crate::i18n::lang(), crate::i18n::Lang::Fr);
+    }
+
+    #[test]
     fn a_click_selects_a_placeholder_and_backspace_removes_it() {
         let dir = tempfile::tempdir().unwrap();
         let (first, second) = (dir.path().join("a.png"), dir.path().join("b.png"));
@@ -2230,19 +2256,19 @@ mod tests {
         // Backspace removes it whole; the other one is #1 now, with its own image.
         press(&mut app, KeyCode::Backspace);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, [paste::Image::Path(second)]);
+        assert_eq!(app.editor.images(), [paste::Image::Path(second)]);
         // Typed text takes the place of a selection; a click elsewhere puts the cursor there.
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
         type_text(&mut app, "x");
         assert_eq!(app.editor.text(), " x ");
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         let (x, y) = find(&mut app, " x ");
         click(&mut app, x, y);
         assert_eq!((app.editor.split().0, app.editor.selection()), ("", None));
         // An arrow forgets a selection without touching the text.
-        app.editor.set("[Image #1]".into());
-        app.images = vec![paste::Image::Path(first)];
+        app.editor.take();
+        app.editor.insert_image(paste::Image::Path(first));
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
         press(&mut app, KeyCode::Left);
@@ -4413,6 +4439,25 @@ mod tests {
         let words = json!({ "command": ["ls", "-la"] });
         let (command, language) = view::card_input(&words);
         assert_eq!((command.as_str(), language), ("ls -la", "sh"));
+
+        let host = json!({
+            "argv": ["/usr/bin/ls", "-l", "two words", "a'b", ""],
+            "cwd": "/fixture", "reason": "Inspect the project"
+        });
+        let (command, language) = view::card_input(&host);
+        assert_eq!(
+            (command.as_str(), language),
+            ("/usr/bin/ls -l 'two words' 'a'\\''b' ''", "sh")
+        );
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": {
+                "id": "c2", "name": "command.once", "kind": "host_call", "input": host
+            }
+        }))));
+        let rows = screen(&mut app, 100, 30);
+        assert!(has(&rows, "Dossier : /fixture"));
+        assert!(has(&rows, "Motif : Inspect the project"));
     }
 
     #[test]

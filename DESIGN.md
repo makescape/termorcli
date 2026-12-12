@@ -288,13 +288,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   latest exchanges below its row. Enter always resumes the selected session. On a harness with
   session metadata, `ctrl+t` switches between active and archived sessions. `ctrl+a` archives the
   selected active session or restores the selected archived session. Its conversation stays stored.
+  `Ctrl+f` toggles the fork tree. A fork appears indented below its source with its starting
+  turn when known. A fork whose source is outside the visible sessions appears on its own.
   `ctrl+x` (the key that stops a sub-agent in `/agents`, after a confirmation too) deletes the
   selected session, on the archive keys' row (`Ctrl+x:delete`, `Ctrl+x:supprimer`): a confirmation
   first, `Delete this session?` naming it and saying that its conversation, its worktree and its
   uncommitted changes are deleted for good (`Supprimer cette session ?`). Enter calls
   `harness_delete` and the list loses the row at once, so it can be neither resumed nor deleted
-  again meanwhile; it comes back if the harness refuses. Esc keeps it. The open session is not deleted
-  from there: the footer says to leave it first.
+  again meanwhile; it comes back if the harness refuses. Esc keeps it. Use `/delete` (`/supprimer`)
+  to delete the open session. It asks for the same confirmation, refuses while a turn is running,
+  and returns to a new session when the harness confirms deletion. For a session in the project
+  folder, the confirmation says that its conversation will be deleted and the folder remains.
 - **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
   a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
   The rename box starts with the existing title, Enter saves and Esc cancels. The harness
@@ -339,6 +343,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   A list opened from the palette says `esc back`: `esc`, `←`
   or Backspace on an empty filter return to the palette, on the row it was opened from, and a
   model's effort list returns there too. Opened by its own command or a click, a list closes.
+  A left click outside a menu or modal invokes the same cancel action as Esc, including for
+  sign-in. The full-screen resume list has no outside area.
   The engine list holds every engine the harness announces, its hint the provider then its state
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
   the footer says why. `/model` opens a searchable modal for every engine. The model modal shows
@@ -815,11 +821,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
   completes `/name `, `enter` runs the command selected and takes its text out of the composer;
   with no command of that name, `enter` sends the line as a message. The engine command opens a quick
-  list in the same place. The model command opens a modal (see *Dialogs*). A value after `/model`, `/effort`,
+  list in the same place. `/clear`, `/exit`, `/sessions` and `/models` also work as keyboard aliases.
+  The model command opens a modal (see *Dialogs*). A value after `/model`, `/effort`,
   `/engine` or `/lang` applies that choice directly. A space after one of these names
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
   the valid values in the footer.
+- **Goal**: `/goal <objective>` (`/objectif`) sets an objective the daemon continues across
+  turns. `/goal` reads the current objective and its state. `/goal pause`, `/goal resume`
+  and `/goal clear` control it. The sidebar shows the current objective and state.
+  The footer explains when the daemon lacks `goalProtocol` or `runtime.goal` is disabled.
+  The conversation keeps the goal notices as the daemon sends them.
 - **Custom commands**: `commands/*.md` in the user's `~/.orcli` folder and
   `.orcli/commands/*.md` in the session folder appear after built-in commands.
   The filename names the command. Its hint is the front matter's `description:` or
@@ -862,7 +874,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
   (a dialog when the palette opens it) of the folder's
   skills and declared agents, each named with its kind and description as the hint, filtered by what
-  is typed. Enter or Tab replaces the `$` and what follows it by `$name `; Esc leaves them as text. An empty list says why:
+  is typed. Enter or Tab replaces the `$` and what follows it by `$name `. Esc leaves the
+  text. Typing more in the same word or pressing `Ctrl+Space` at its end reopens the list.
+  An empty list says why:
   none for this folder, still loading, or (an older harness) that it comes with the first message.
 - **Files and folders** (`@` at the start of the message or after a space): a menu of the message, of the session
   folder's files and folders (what git tracks or would track, else a walk that skips hidden folders
@@ -872,13 +886,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   letters are highlighted; long paths lose their beginning so the file name stays visible.
   It opens at once, `the list is loading…` until the listing, run off the interface's thread,
   comes back. Tab on a folder completes `@folder/` and keeps the list open inside it.
-  An explicit `@../` or `@../../` lists the immediate entries of that directory. Tab on a
-  folder keeps browsing from that path. Choosing a file there puts a removable file reference
+  An explicit path starting with `../` at any depth, `~/`, or an absolute path lists that
+  directory's immediate entries and matches by prefix, ignoring case. Hidden directories
+  appear only after a dot. Either slash works when typing a path. Enter or Tab on an external
+  folder keeps browsing from that path. An unreadable folder shows an error in the list.
+  Choosing a file there puts a removable file reference
   in the draft and includes a snapshot of its text with the message. The session keeps its
   folder and tool permissions. An external file must be regular UTF-8 text. The message and
   its joined text together fit within the harness's 64 KiB prompt limit.
   Enter or Tab on a file inserts `@path `, as Claude Code and Codex name a file. Enter on a
-  folder inserts its path and a space. Esc leaves what is typed.
+  local folder inserts its path and a space. Esc leaves the text. Typing more in the same
+  word or pressing `Ctrl+Space` at its end reopens the list.
   Typing `#` (the `file_range` shortcut) after choosing a file replaces the inserted space, so `@path#10` names
   one line and `@path#10-20` names an inclusive range. Paths that contain spaces or a
   hash are quoted. On send, the daemon reads the file in the task's folder and the
@@ -890,7 +908,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   terminal text paste works as before. If no clipboard content can be read, the footer says
   to paste an image path on this machine. A late read is discarded if the draft or cursor moved.
   It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others
-  are numbered again from 1. As in Codex, a left click selects it (drawn reversed: `SURFACE` on
+  are numbered again from 1. Only a placeholder inserted by the editor carries an image.
+  A typed, pasted or recalled placeholder written as text stays ordinary text.
+  As in Codex, a left click selects it (drawn reversed: `SURFACE` on
   `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts
   the cursor there. No underline and no link: Windows Terminal underlines every OSC 8 link. Thumbnails
   were tried (Kitty, Sixel) and left out: they did not render reliably in Windows Terminal.
@@ -905,6 +925,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   removes it, and typing replaces it. The wheel scrolls the conversation three rows a turn; in a
   list, it moves the selection. The terminal's own selection
   stays at hand with shift held. A click without a drag on a block's `[Copy]` button copies it.
+  A click that dismisses a dialog has no effect on a control beneath it.
   Set `"mouse": false` to leave all mouse events to the terminal.
   In tmux with mouse off, orcli also leaves them to the terminal.
 - **Prompt to the top on send**, as Grok's "Snap prompt to top on send": a message sent goes
@@ -1157,6 +1178,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   string, or its words joined) highlighted as shell, a cell's code as its language (Python when
   it names none), any other input as JSON in `TEXT`, on `SURFACE`: the first line behind `│`, the
   next ones behind `┆`, and `·` where a line too long for the card goes on (the bars `HINT`).
+  A one-time host command shows its argument list as a shell command with argument boundaries
+  preserved, followed by separate rows for its working directory and reason.
   Then a blank row and the answers the daemon offers, one radio row each,
   numbered from 1 without a gap (Grok skips some numbers; orcli does not): `1 (●) Allow (y)`
   chosen in the selected style to both edges, `2 (○) Whole turn (t)` otherwise (the digit `TEXT`,

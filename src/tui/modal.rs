@@ -16,11 +16,20 @@ use std::cell::Cell;
 thread_local! {
     /// Where the `[✗]` of the modal drawn in this frame is: a click there closes it.
     static CLOSE: Cell<Option<Rect>> = const { Cell::new(None) };
+    static BOUNDS: Cell<Option<Rect>> = const { Cell::new(None) };
 }
 
 /// The close button of the frame being drawn, forgotten for the next one.
 pub fn take_close() -> Option<Rect> {
     CLOSE.take()
+}
+
+pub fn remember_bounds(rect: Rect) {
+    BOUNDS.set(Some(rect));
+}
+
+pub fn take_bounds() -> Option<Rect> {
+    BOUNDS.take()
 }
 
 /// A key and what it does, as a keys row or a hint bar says them.
@@ -68,6 +77,7 @@ pub fn open_reader(frame: &mut Frame, rect: Rect) -> Modal {
 
 /// The frame of a modal over `rect`, cleared to the canvas.
 fn framed(frame: &mut Frame, rect: Rect, title: &str, border: BorderType) -> Modal {
+    remember_bounds(rect);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .border_type(border)
