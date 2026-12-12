@@ -49,6 +49,23 @@ pub struct ForkOrigin {
     pub turn: Option<u64>,
 }
 
+pub struct Worktree {
+    pub path: PathBuf,
+    pub base: String,
+    pub branch: Option<String>,
+}
+
+impl Worktree {
+    pub fn from_journal(events: &Value) -> Option<Self> {
+        let payload = &events.as_array()?.first()?["payload"];
+        Some(Self {
+            path: text(payload, "worktree")?.into(),
+            base: text(payload, "base")?.to_owned(),
+            branch: text(payload, "branch").map(str::to_owned),
+        })
+    }
+}
+
 /// Visible roots and descendants, preserving the existing sort order within each group.
 pub fn tree(sessions: &[Past]) -> Vec<(&Past, usize)> {
     let rows: HashMap<_, _> = sessions

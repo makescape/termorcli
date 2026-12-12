@@ -2779,6 +2779,10 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let (place, place_color) = match app.settings.placement.as_deref() {
         _ if app.own_folder.is_some() => (tr!("no project", "sans projet"), STRONG),
+        Some("worktree") if app.worktree.is_some() => (
+            tr!("isolated worktree, detached", "worktree isolé, détaché"),
+            GREEN,
+        ),
         Some("worktree") => (tr!("isolated worktree", "worktree isolé"), GREEN),
         Some(_) => (tr!("folder", "dossier"), STRONG),
         None => ("…", STRONG),
@@ -2833,6 +2837,33 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         pair(tr!("Place", "Lieu"), place, room, place_color),
         pair(tr!("State", "État"), state, room, state_color),
     ]);
+    if let Some(tree) = &app.worktree {
+        let base: String = tree.base.chars().take(7).collect();
+        let base = match tree.branch.as_deref() {
+            Some(branch) => {
+                let branch = truncate(branch, room.saturating_sub(12 + width(&base)));
+                format!("{branch} @ {base}")
+            }
+            None => base,
+        };
+        lines.push(pair("Base", &base, room, STRONG));
+        if lines.len() + 2 < usize::from(inner.height) {
+            let path = truncate(&short_folder(&tree.path), room);
+            app.drawn.borrow_mut().worktree_path = Some((
+                Area {
+                    x: inner.x,
+                    y: inner.y + lines.len() as u16,
+                    width: width(&path) as u16,
+                    height: 1,
+                },
+                tree.path.to_string_lossy().into_owned(),
+            ));
+            lines.push(Line::styled(
+                path,
+                theme::fg(TEXT).add_modifier(Modifier::UNDERLINED),
+            ));
+        }
+    }
     if let Some((objective, state)) = app.goal_summary() {
         lines.push(pair(tr!("Goal", "Objectif"), state, room, BLUE));
         lines.extend(
@@ -2941,7 +2972,8 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let apply = !app.changes.is_empty()
         && app.settings.placement.as_deref() == Some("worktree")
         && free > 1;
-    let rows = free - usize::from(apply);
+    let git_note = apply && free > 3 && app.settings.mode != BYPASS && !app.bash_harness;
+    let rows = free - usize::from(apply) - usize::from(git_note);
     let shown = match app.changes.len() <= rows {
         true => app.changes.len(),
         false => rows.saturating_sub(1),
@@ -2983,6 +3015,15 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     if apply {
         lines.push(Line::styled(
             tr!("/apply to bring them over", "/appliquer pour les reporter"),
+            theme::fg(FAINT),
+        ));
+    }
+    if git_note {
+        lines.push(Line::styled(
+            tr!(
+                "Isolated kernel cannot commit",
+                "Le noyau isolé ne peut pas committer"
+            ),
             theme::fg(FAINT),
         ));
     }

@@ -15,6 +15,7 @@ pub enum PickerKind {
     Effort,
     Speed,
     Mode,
+    Place,
     /// A past session to resume (`orcli resume`).
     Session,
     Fork,
@@ -348,6 +349,7 @@ pub enum Confirmation {
     DeleteSession {
         task: String,
     },
+    UseProjectFolder(std::path::PathBuf),
 }
 
 /// A report opened by `/doctor` or `/status`, with its current scroll position.
@@ -545,6 +547,14 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ("speed", tr!("Speed", "Vitesse"), "/speed"),
         ("plan", tr!("Plan / build", "Plan / construction"), "/plan"),
         (
+            "place",
+            tr!(
+                "Choose where the session works",
+                "Choisir où travaille la session"
+            ),
+            "/place",
+        ),
+        (
             "skills",
             tr!("Skills & agents", "Compétences et agents"),
             "$",
@@ -698,6 +708,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("rename", &["rename", "renommer"]),
     ("goal", &["goal", "objectif"]),
     ("delete", &["delete", "supprimer"]),
+    ("place", &["place", "lieu"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
@@ -839,7 +850,7 @@ pub fn palette_section(id: &str) -> &'static str {
         | "diff" => {
             tr!("Session", "Session")
         }
-        "engine" | "model" | "effort" | "speed" | "plan" => {
+        "engine" | "model" | "effort" | "speed" | "plan" | "place" => {
             tr!("Model & mode", "Modèle et mode")
         }
         "skills" | "agents" | "workers" | "init" | "review" => {
@@ -1029,7 +1040,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "delete",
-                "diff", "engine", "model", "effort", "speed", "plan", "skills", "agents",
+                "diff", "engine", "model", "effort", "speed", "plan", "place", "skills", "agents",
                 "workers", "init", "review", "apply", "details", "sidebar", "find", "copy",
                 "export", "login", "logout", "lang", "theme", "density", "doctor", "status",
                 "update", "mcp", "mcps", "rules", "ps", "editor", "help", "quit"

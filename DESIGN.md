@@ -179,8 +179,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   for what is new below or a toast, then the composer or a permission card in its place. From 110
   columns, a 40-column sidebar on the canvas, the screen's whole height, behind a `BORDER_DIM`
   edge, its title on the first row's: the session's title in
-  bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context, the
-  files it changed, and the harness build at the bottom in `FAINT`. Above that build, as OpenCode's
+  bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context,
+  the files it changed, and the harness build at the bottom in `FAINT`. The placement shows
+  a worktree's detached state, starting commit and source branch when the journal has them.
+  Clicking the abbreviated worktree path copies the full path. Above the build, as OpenCode's
   update notice, the update the background check found (`update: orcli 0.2.0 · harness 0.3.1 ·
   /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart orcli to use
   it` in `GREEN`; the footer says a new finding once (`update available: … (/update)`), and a failed
@@ -832,6 +834,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   and `/goal clear` control it. The sidebar shows the current objective and state.
   The footer explains when the daemon lacks `goalProtocol` or `runtime.goal` is disabled.
   The conversation keeps the goal notices as the daemon sends them.
+- **Session placement**: before the first turn, `/place` (`/lieu`) reads the Kernel's options
+  for the current folder. A Git project offers its own folder and a detached worktree.
+  Choosing the project folder requires confirmation because edits go directly there.
+  Worktree changes stay in that directory until `/apply`. Its Git metadata is read-only
+  to the isolated kernel, including when it tries to commit.
 - **Custom commands**: `commands/*.md` in the user's `~/.orcli` folder and
   `.orcli/commands/*.md` in the session folder appear after built-in commands.
   The filename names the command. Its hint is the front matter's `description:` or

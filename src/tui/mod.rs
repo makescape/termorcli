@@ -3956,6 +3956,30 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_names_the_detached_worktree_and_copies_its_full_path() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-test".to_owned());
+        app.transcript.push(Item::User("test".into()));
+        app.update(Msg::Reply(Call::Worktree("desk-test".into()), Ok(json!([
+            {"payload": {"worktree": "/fixture/data/worktrees/desk-test", "base": "925cea3d9d3", "branch": "main"}}
+        ]))));
+        let rows = screen(&mut app, 130, 32);
+        assert!(has(&rows, "worktree isolé, détaché"));
+        assert!(has(&rows, "main @ 925cea3"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let rows = screen(&mut app, 130, 32);
+            assert!(has(&rows, "isolated worktree, detached"));
+        });
+        let area = app.drawn.borrow().worktree_path.as_ref().unwrap().0;
+        click(&mut app, area.x, area.y);
+        assert_eq!(
+            app.copy.take().as_deref(),
+            Some("/fixture/data/worktrees/desk-test")
+        );
+    }
+
+    #[test]
     fn a_low_terminal_elides_the_changed_files_rather_than_cover_them() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

@@ -326,6 +326,8 @@ pub enum Call {
     EditedChanges(String, i64, bool, Value),
     Compact(String),
     Apply,
+    PlaceOptions(PathBuf),
+    Worktree(String),
     Goal(String, u32),
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
@@ -525,6 +527,7 @@ pub struct Drawn {
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
     pub changed_files: Vec<(Area, String)>,
+    pub worktree_path: Option<(Area, String)>,
     /// First row, last possible first row, and rows per page in the agent dialog.
     pub agent_scroll: (usize, usize, usize),
     /// The parts of the composer's toolbar, each with the command a click on it runs.
@@ -645,6 +648,8 @@ pub struct App {
     pub keys: keymap::Keys,
     /// The user chose the placement: what the harness says of the folder does not replace it.
     placement_given: bool,
+    pub worktree: Option<sessions::Worktree>,
+    worktree_reading: bool,
     /// Why the harness would refuse a task in the folder, as it said it, when no folder of
     /// its own could take its place either.
     pub folder_error: Option<String>,
@@ -1060,6 +1065,8 @@ impl App {
             daemon,
             tx,
             placement_given: settings.placement.is_some(),
+            worktree: None,
+            worktree_reading: false,
             folder_error: None,
             project_system: None,
             deleting: HashSet::new(),
@@ -1283,6 +1290,7 @@ impl App {
             "rules" => self.supports("projectRuleProtocol"),
             "workers" => self.supports("workersProtocol"),
             "goal" => self.supports("goalProtocol"),
+            "place" => !self.bash_harness && self.ssh_host().is_none() && self.task.is_none(),
             _ => true,
         }
     }
@@ -1867,6 +1875,8 @@ impl App {
         self.settings.effort = None;
         self.speed_fast = None;
         self.settings.placement = Some(past.placement.clone());
+        self.worktree = None;
+        self.worktree_reading = false;
         self.placement_given = true;
         self.folder_error = None;
         // Another session than the one without a project works where it worked.
@@ -1895,6 +1905,7 @@ impl App {
             json!({ "taskId": past.id }),
         );
         self.read_changes();
+        self.read_worktree();
         self.past = Some(past);
         self.read_activity();
         self.load_catalog();
@@ -1904,6 +1915,75 @@ impl App {
     fn check_folder(&self) {
         let params = json!({ "folder": self.settings.folder });
         self.call(Call::Folder, "harness_folder_kind", params);
+    }
+
+    fn read_worktree(&mut self) {
+        let Some(task) = self.task.clone() else {
+            return;
+        };
+        if self.worktree.is_none()
+            && !self.worktree_reading
+            && self.settings.placement.as_deref() == Some("worktree")
+        {
+            self.worktree_reading = true;
+            self.call(
+                Call::Worktree(task.clone()),
+                "harness_journal",
+                json!({ "taskId": task, "kind": "task.created", "limit": 1 }),
+            );
+        }
+    }
+
+    fn open_place(&mut self) {
+        if self.bash_harness || self.ssh_host().is_some() {
+            return self.flash(tr!(
+                "Choosing a worktree requires a local Kernel session.",
+                "Le choix d’un worktree exige une session Kernel locale."
+            ));
+        }
+        if self.task.is_some() || self.own_folder.is_some() {
+            return self.flash(tr!(
+                "Choose the location before starting a new project session.",
+                "Choisis le lieu avant de démarrer une nouvelle session de projet."
+            ));
+        }
+        let mut picker = Picker::new(
+            PickerKind::Place,
+            tr!("Session location", "Lieu de la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!(
+            "Reading folder options…",
+            "Lecture des options du dossier…"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+        let folder = self.settings.folder.clone();
+        self.call(
+            Call::PlaceOptions(folder.clone()),
+            "harness_folder_kind",
+            json!({ "folder": folder }),
+        );
+    }
+
+    fn set_place(&mut self, placement: &str) {
+        if self.task.is_none() && self.own_folder.is_none() {
+            if self.settings.placement.as_deref() != Some(placement) {
+                self.drop_prepared();
+            }
+            self.placement_given = true;
+            self.settings.placement = Some(placement.to_owned());
+            self.toast(if placement == "worktree" {
+                tr!(
+                    "Session location: isolated worktree",
+                    "Lieu de la session : worktree isolé"
+                )
+            } else {
+                tr!(
+                    "Session location: project folder",
+                    "Lieu de la session : dossier du projet"
+                )
+            });
+        }
     }
 
     /// The harness refused the launch folder (`reason`, as it said it): the session works
@@ -5746,7 +5826,10 @@ impl App {
                     Some("idle") if self.compacting_since.take().is_some() => {
                         self.read_activity();
                     }
-                    Some("running") => self.ran = true,
+                    Some("running") => {
+                        self.ran = true;
+                        self.read_worktree();
+                    }
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran && self.busy => {
                         let offer = std::mem::take(&mut self.plan_turn)
@@ -5875,6 +5958,8 @@ impl App {
     /// task, the next message starts one. What the harness says of the folder may be why.
     fn start_failed(&mut self) {
         self.task = None;
+        self.worktree = None;
+        self.worktree_reading = false;
         self.goal = Value::Null;
         self.goal_mutating = false;
         self.goal_show = false;
@@ -5899,6 +5984,56 @@ impl App {
 
     fn reply(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
+            (Call::Worktree(task), result) if self.task.as_ref() == Some(&task) => {
+                self.worktree_reading = false;
+                self.worktree = result
+                    .ok()
+                    .as_ref()
+                    .and_then(sessions::Worktree::from_journal);
+            }
+            (Call::PlaceOptions(folder), result)
+                if self.settings.folder == folder && self.task.is_none() =>
+            {
+                if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                    if picker.kind == PickerKind::Place {
+                        match result {
+                            Ok(info) => {
+                                let git = info["kind"] == "worktree";
+                                picker.choices = vec![Choice::new(
+                                    if git { "project-folder" } else { "folder" },
+                                    tr!("Project folder", "Dossier du projet"),
+                                    tr!(
+                                        "Changes go directly into this folder",
+                                        "Les changements vont directement dans ce dossier"
+                                    ),
+                                )];
+                                if git {
+                                    picker.choices.push(Choice::new(
+                                        "worktree",
+                                        tr!("Isolated worktree", "Worktree isolé"),
+                                        tr!(
+                                            "Changes stay separate until /apply",
+                                            "Les changements restent isolés jusqu’à /appliquer"
+                                        ),
+                                    ));
+                                }
+                                picker.selected = usize::from(
+                                    git && self.settings.placement.as_deref() == Some("worktree"),
+                                );
+                                picker.empty = None;
+                            }
+                            Err(error) => {
+                                picker.empty = Some(tr!(
+                                    "Cannot read folder options",
+                                    "Impossible de lire les options du dossier"
+                                ));
+                                self.flash(error);
+                            }
+                        }
+                    }
+                }
+            }
+            (Call::Worktree(_) | Call::PlaceOptions(_), _) => {}
             (Call::Goal(task, asked), result)
                 if self.task.as_ref() == Some(&task) && self.goal_asked == asked =>
             {
@@ -7128,6 +7263,16 @@ impl App {
                     .map(|(_, path)| path.clone());
                 if path.is_some() {
                     return self.open_diff(path);
+                }
+                let worktree = self
+                    .drawn
+                    .borrow()
+                    .worktree_path
+                    .as_ref()
+                    .filter(|(area, _)| area.contains(column, row))
+                    .map(|(_, path)| path.clone());
+                if let Some(path) = worktree {
+                    return self.copied(path);
                 }
                 let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
@@ -10200,6 +10345,10 @@ impl App {
                     self.deleting.insert(task);
                     self.refresh_session_list();
                 }
+                Confirmation::UseProjectFolder(folder) if self.settings.folder == folder => {
+                    self.set_place("folder");
+                }
+                Confirmation::UseProjectFolder(_) => {}
             }
         }
     }
@@ -11601,6 +11750,8 @@ impl App {
         self.compact_requested = false;
         self.compacting_since = None;
         self.task_instance = None;
+        self.worktree = None;
+        self.worktree_reading = false;
         self.goal = Value::Null;
         self.goal_mutating = false;
         self.goal_show = false;
@@ -11644,6 +11795,7 @@ impl App {
             "new" if self.busy => self.flash(busy()),
             "new" => self.new_session(true),
             "delete" => self.current_delete(),
+            "place" => self.open_place(),
             "engine" if self.task.is_some() && !self.can_switch_engine() => self.flash(busy()),
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
@@ -12209,6 +12361,22 @@ impl App {
                 self.remember_choice();
             }
             PickerKind::Mode => self.set_mode(choice.id),
+            PickerKind::Place if choice.id == "project-folder" => {
+                self.dialog = Some(Dialog::Confirm {
+                    title: tr!(
+                        "Work in the project folder?",
+                        "Travailler dans le dossier du projet ?"
+                    ),
+                    message: tr!(
+                        "The session will change the project files directly.",
+                        "La session modifiera directement les fichiers du projet."
+                    )
+                    .to_owned(),
+                    picker: None,
+                    action: Confirmation::UseProjectFolder(self.settings.folder.clone()),
+                });
+            }
+            PickerKind::Place => self.set_place(&choice.id),
             PickerKind::Lang => {
                 i18n::set(if choice.id == "fr" {
                     Lang::Fr
@@ -16368,6 +16536,36 @@ mod tests {
             }),
         ));
         app
+    }
+
+    #[test]
+    fn place_reads_the_locations_and_requires_confirmation_for_the_project_folder() {
+        let mut app = app();
+        let folder = app.settings.folder.clone();
+        send_text(&mut app, "/lieu");
+        assert_eq!(
+            calls_of(&app, "harness_folder_kind").last(),
+            Some(&json!({"folder": folder}))
+        );
+        app.update(Msg::Reply(
+            Call::PlaceOptions(folder.clone()),
+            Ok(json!({"kind": "worktree"})),
+        ));
+        assert_eq!(
+            picker_of(&app)
+                .choices
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["project-folder", "worktree"]
+        );
+        pick_in_list(&mut app, "Dossier du projet");
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { .. })));
+        assert_eq!(app.settings.placement.as_deref(), Some("worktree"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.placement.as_deref(), Some("folder"));
+        send_text(&mut app, "bonjour");
+        assert_eq!(calls_of(&app, "harness_start")[0]["placement"], "folder");
     }
 
     #[test]
