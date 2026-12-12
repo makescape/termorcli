@@ -220,6 +220,16 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             tr!("Loading sessions…", "Chargement des sessions…"),
             &app.keys,
         ),
+        Some(Dialog::CheckingLogin { name, .. }) => notice_box(
+            frame,
+            area,
+            dialog::command_title("login"),
+            &trf!(
+                "Checking {name} sign-in…",
+                "Vérification de la connexion à {name}…"
+            ),
+            &app.keys,
+        ),
         Some(Dialog::Arguments(form)) => arguments_box(frame, area, form, &app.keys),
         Some(Dialog::Notice { title, message }) => {
             notice_box(frame, area, title, message, &app.keys)
@@ -4459,7 +4469,7 @@ fn sign_in_box(
         lines.extend(say(error, RED));
     }
     lines.push(Line::default());
-    // Wrapped at its spaces: `/login` is never cut on a narrow terminal.
+    // Wrapped at its spaces so `/connect` stays whole on a narrow terminal.
     let mut hints = Vec::new();
     if endpoint_catalog && !sign_in.saving {
         hints.push((KeyAction::Submit, tr!("retry", "réessayer")));
@@ -4478,7 +4488,7 @@ fn sign_in_box(
             .kind
         {
             SignInKind::Mcp => tr!("/mcps to try again", "/mcps pour réessayer").to_owned(),
-            _ => tr!("/login to try again", "/login pour réessayer").to_owned(),
+            _ => tr!("/connect to try again", "/connect pour réessayer").to_owned(),
         });
     let hint = (!keys.is_empty())
         .then_some(keys)

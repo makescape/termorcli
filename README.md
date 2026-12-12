@@ -320,7 +320,13 @@ in the composer. The new engine starts its own provider conversation for that sa
 The interface speaks English by default; `--lang fr` (or `ORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Menus name slash commands the same in both languages (`/new`, `/status`); only their
 descriptions are translated, and a French name typed whole (`/nouveau`, `/reprendre`…) still runs its command. What the harness says is shown as it wrote it.
-`/login` (`/connexion`) checks existing logins first. For Codex, choose **This computer**
+`/connect` lists engines and their sign-in state. Choose one to connect or reconnect,
+or use `/connect grok` to go straight to Grok. `/login`, `/connexion` and `/signin` also work.
+This checks existing logins first and keeps your current engine. With Kernel,
+`/engine grok` selects Grok directly and opens its sign-in if needed. Cancel with Esc
+to keep the previous engine. If the current conversation's CLI login has expired,
+signing in to the same engine lets you continue on its managed account.
+For Codex, choose **This computer**
 to open a local browser or **Another device** to display a link and a one-time code
 (`ctrl+y` copies the code). The daemon advertises the available choices. Older daemons
 use their platform default. Claude Code opens its own sign-in page and accepts a pasted

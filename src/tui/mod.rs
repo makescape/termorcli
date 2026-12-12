@@ -3071,9 +3071,6 @@ mod tests {
                     press(&mut app, KeyCode::Char(ch));
                 }
                 press(&mut app, KeyCode::Enter);
-                assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
-                    if picker.chosen().is_some_and(|choice| choice.id == "openrouter")));
-                press(&mut app, KeyCode::Enter);
                 let Some(Dialog::Picker(picker)) = &app.dialog else {
                     panic!("expected OpenRouter catalog picker");
                 };
@@ -3192,7 +3189,7 @@ mod tests {
         let rows = screen(&mut app, 100, 30).join("\n");
         assert!(rows.contains("code expiré"), "{rows}");
         assert!(
-            rows.contains("échap pour fermer · /login pour réessayer"),
+            rows.contains("échap pour fermer · /connect pour réessayer"),
             "{rows}"
         );
         assert!(!rows.contains("entrée pour envoyer"), "{rows}");
@@ -3246,7 +3243,7 @@ mod tests {
         app.update(Msg::Reply(Call::Login(0), Err("refusée ".repeat(100))));
         let rows = screen(&mut app, 32, 10).join("\n");
         assert!(rows.contains("refusée") && rows.contains('…'), "{rows}");
-        assert!(rows.contains("/login pour réessayer"), "{rows}");
+        assert!(rows.contains("/connect pour réessayer"), "{rows}");
     }
 
     #[test]
@@ -3254,7 +3251,7 @@ mod tests {
         let mut app = claude_box(None);
         app.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
         let rows = screen(&mut app, 32, 30).join("\n");
-        assert!(rows.contains("/login pour réessayer"), "{rows}");
+        assert!(rows.contains("/connect pour réessayer"), "{rows}");
     }
 
     #[test]
@@ -5598,14 +5595,21 @@ mod tests {
         assert!(has(&menu, "│ ❯ /mo"), "{menu:#?}");
         // Between two rules, the count of matches on the first, each argument hinted.
         assert!(
-            has(&menu, "/engine [moteur]   Changer de moteur"),
+            has(&menu, "/engine [moteur]    Changer de moteur"),
             "{menu:#?}"
         );
         assert!(
-            has(&menu, "❯ /model [modèle]    Changer de modèle"),
+            has(
+                &menu,
+                "/connect [moteur]   Connecter ou reconnecter un moteur"
+            ),
             "{menu:#?}"
         );
-        assert!(menu[at("❯ /model") - 1].ends_with("─3─"), "{menu:#?}");
+        assert!(
+            has(&menu, "❯ /model [modèle]     Changer de modèle"),
+            "{menu:#?}"
+        );
+        assert!(menu[at("❯ /model") - 1].ends_with("─4─"), "{menu:#?}");
         assert!(
             at("❯ /model") < at("│ ❯ /mo ") && !has(&menu, "/mode [mode]"),
             "{menu:#?}"
@@ -6376,7 +6380,7 @@ mod tests {
     fn help_and_dialogs_draw_inside_small_and_large_terminals() {
         for command in [
             "/help", "/status", "/doctor", "/engine", "/model", "/effort", "/lang", "/theme",
-            "/density", "/mcps", "/rules", "/ps", "/login", "/place",
+            "/density", "/mcps", "/rules", "/ps", "/connect", "/login", "/place",
         ] {
             let (tx, _) = channel();
             let mut app = App::new(None, tx, settings());
