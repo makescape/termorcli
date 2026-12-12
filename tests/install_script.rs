@@ -1,7 +1,6 @@
 //! `scripts/install.sh` run without a terminal, with a fake `cargo` that puts this build of
 //! orcli and a stand-in daemon where the script looks for them: a harness of another
-//! RPC protocol is refused before anything installed changes. Unix only: `install.ps1`
-//! follows the same steps on Windows.
+//! RPC protocol is refused before anything installed changes. Also exercises uninstall.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -138,6 +137,51 @@ fn entries(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn uninstall_keeps_data_by_default_and_only_removes_its_own_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = dir.path().join("orcli");
+    let bin = install.join("bin/orcli");
+    executable(&bin, "#!/bin/sh\nexit 0\n");
+    std::fs::create_dir(install.join("harness")).unwrap();
+    std::fs::create_dir(install.join("data")).unwrap();
+    std::fs::write(install.join("data/journal"), "fixture journal").unwrap();
+    std::fs::write(install.join("history.jsonl"), "fixture history").unwrap();
+    std::fs::write(install.join("last.json"), "fixture choices").unwrap();
+    let link = dir.path().join(".local/bin/orcli");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&bin, &link).unwrap();
+    let uninstall = |args: &[&str]| {
+        Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall.sh"))
+            .args(args)
+            .env("HOME", dir.path())
+            .env("ORCLI_HOME", &install)
+            .env("ORCLI_LANG", "en")
+            .output()
+            .unwrap()
+    };
+    let missing = uninstall(&["--home"]);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--home expects a folder"));
+    let retained = uninstall(&[]);
+    assert!(retained.status.success(), "{retained:?}");
+    assert!(!link.is_symlink());
+    assert!(!install.join("bin").exists() && !install.join("harness").exists());
+    assert_eq!(read(&install.join("data/journal")), "fixture journal");
+    assert_eq!(read(&install.join("history.jsonl")), "fixture history");
+    assert_eq!(read(&install.join("last.json")), "fixture choices");
+
+    let other = dir.path().join("other-orcli");
+    executable(&other, "#!/bin/sh\nexit 0\n");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let purged = uninstall(&["--purge"]);
+    assert!(purged.status.success(), "{purged:?}");
+    assert!(!install.exists());
+    assert_eq!(std::fs::read_link(link).unwrap(), other);
+    assert!(other.is_file());
 }
 
 /// A orcli checkout with its script, an empty home and a orcharness checkout, as

@@ -1541,6 +1541,84 @@ fn status_and_call_emit_json_and_bad_commands_do_not_contact_the_daemon() {
     }
 }
 
+#[test]
+fn installation_location_falls_back_from_empty_variables_and_harness_flag_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("user");
+    let xdg = dir.path().join("app-data");
+    let expected = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/orcli")
+    } else {
+        xdg.join("orcli")
+    };
+    std::fs::create_dir_all(&expected).unwrap();
+    let fixture = dir.path().join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
+    let _fixture = cli_with_daemon(&fixture);
+    let program = fixture.join("harness");
+    serve(&expected.join("data"), &program);
+    let cli = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_orcli"));
+        command
+            .args(["status", "--json"])
+            .env("ORCLI_LANG", "en")
+            .env("ORCLI_HOME", "")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg)
+            .env_remove("ORCLI_PROFILE")
+            .env_remove("ORCLI_DEBUG");
+        command
+    };
+    let selected = cli()
+        .env("ORCLI_HARNESS", "/missing-harness")
+        .arg("--harness")
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(selected.status.success(), "{selected:?}");
+    let selected: serde_json::Value = serde_json::from_slice(&selected.stdout).unwrap();
+    assert_eq!(selected["rpcProtocol"], orcharness_rpc::PROTOCOL_VERSION);
+
+    let package_root = expected.join("harness");
+    let package = package_root.join("fixture");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::copy(&program, package.join("daemon")).unwrap();
+    std::fs::write(package_root.join("current"), "fixture\n").unwrap();
+    std::fs::write(
+        package.join("harness.json"),
+        serde_json::json!({
+            "version": "fixture",
+            "rpcProtocol": orcharness_rpc::PROTOCOL_VERSION,
+            "launch": { "program": "daemon" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fallback = cli().env("ORCLI_HARNESS", "").output().unwrap();
+    assert!(fallback.status.success(), "{fallback:?}");
+}
+
+#[test]
+fn missing_installation_folder_has_a_localized_error() {
+    for (lang, expected) in [
+        ("en", "orcli folder not found: set ORCLI_HOME"),
+        ("fr", "dossier de orcli introuvable : définis ORCLI_HOME"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .arg("status")
+            .env("ORCLI_LANG", lang)
+            .env_remove("ORCLI_HOME")
+            .env_remove("ORCLI_HARNESS")
+            .env_remove("HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("ORCLI_PROFILE")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
 /// A text the engine commits without streaming it, after one it streamed, is written too,
 /// and the streamed one is not written twice. Each message starts a paragraph (09/12/2026:
 /// they were written end to end).

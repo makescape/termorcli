@@ -29,3 +29,11 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 # Observe the protocol probe's exit without releasing the process group ID.
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Keep the stdio daemon and its engines in orcli's job object.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[[test]]
+name = "install_windows"
+harness = false

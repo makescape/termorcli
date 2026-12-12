@@ -1023,6 +1023,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "unicode-width",
+ "windows-sys",
 ]
 
 [[package]]

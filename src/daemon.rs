@@ -15,6 +15,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod job;
+
 /// How long the daemon gets to exit by itself once its stdin is closed.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -40,7 +43,7 @@ enum Link {
     /// that `shutdown` ends it while calls in flight still hold the daemon. Windows only,
     /// and the tests' fake daemons elsewhere.
     #[cfg_attr(all(unix, not(test)), allow(dead_code))]
-    Stdio(Mutex<Child>),
+    Stdio(StdioProcess),
     Ssh {
         child: Mutex<Child>,
         host: String,
@@ -48,6 +51,20 @@ enum Link {
     /// The daemon shared on the data folder's socket: only this connection ends with orcli.
     #[cfg(unix)]
     Shared(std::os::unix::net::UnixStream),
+}
+
+struct StdioProcess {
+    child: Mutex<Child>,
+    #[cfg(windows)]
+    job: job::Job,
+}
+
+impl StdioProcess {
+    fn terminate(&self, child: &mut Child) {
+        #[cfg(windows)]
+        self.job.terminate();
+        kill_group(child);
+    }
 }
 
 pub struct Daemon {
@@ -517,18 +534,25 @@ impl Daemon {
             .append(true)
             .open(&log)
             .map_err(|e| failed(&log, e))?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg("--stdio")
             .arg("--data")
             .arg(data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| failed(program, e))?;
+            .stderr(stderr);
+        own_process_group(&mut command);
+        let mut child = command.spawn().map_err(|e| failed(program, e))?;
+        #[cfg(windows)]
+        let job = job::Job::attach(&mut child).map_err(|e| failed(program, e))?;
         let client = Self::stdio_client(&mut child, on_incoming);
         Ok(Self {
-            link: Link::Stdio(Mutex::new(child)),
+            link: Link::Stdio(StdioProcess {
+                child: Mutex::new(child),
+                #[cfg(windows)]
+                job,
+            }),
             client,
             data: Some(data.to_owned()),
             started: false,
@@ -627,10 +651,9 @@ impl Daemon {
                 match &mut self.link {
                     // Refused, or silent: killed now, never waited for as a daemon that may
                     // still answer (`Drop` gives that one ten seconds).
-                    Link::Stdio(child) => {
-                        let child = child.get_mut().unwrap_or_else(|p| p.into_inner());
-                        let _ = child.kill();
-                        let _ = child.wait();
+                    Link::Stdio(process) => {
+                        let mut child = process.child.lock().unwrap_or_else(|p| p.into_inner());
+                        process.terminate(&mut child);
                         if let Some(data) = self.data.as_deref().filter(|data| data_in_use(data)) {
                             return Err(in_use(data));
                         }
@@ -853,8 +876,7 @@ fn check_program_flag<T>(
         .stderr(Stdio::null());
     // A group of its own on Unix: what it started (a helper still holding its output) is
     // killed with it.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    own_process_group(&mut command);
     let deadline = Instant::now() + limit;
     let mut child = command
         .spawn()
@@ -946,6 +968,16 @@ fn observe_exit(child: &mut Child) -> std::io::Result<Option<bool>> {
     }
 }
 
+fn own_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+    );
+}
+
 #[cfg(not(unix))]
 fn observe_exit(child: &mut Child) -> std::io::Result<Option<bool>> {
     child.try_wait().map(|exit| exit.map(|exit| exit.success()))
@@ -1006,8 +1038,8 @@ impl Daemon {
     }
 
     pub fn shutdown(&self) {
-        let child = match &self.link {
-            Link::Stdio(child) => child,
+        let process = match &self.link {
+            Link::Stdio(process) => process,
             Link::Ssh { child, .. } => {
                 // This child only forwards the RPC streams. End it without telling the
                 // remote daemon to stop or waiting for the remote turn.
@@ -1025,21 +1057,19 @@ impl Daemon {
                 return;
             }
         };
-        let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
+        let mut child = process.child.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = Instant::now() + EXIT_WAIT;
         let mut closed = false;
         while Instant::now() < deadline {
             closed = closed || self.client.close();
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+            match observe_exit(&mut child) {
+                Ok(Some(_)) => break,
+                Err(error) if error.kind() != std::io::ErrorKind::Interrupted => break,
+                _ => (),
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        process.terminate(&mut child);
     }
 
     /// How the process ended, once `shutdown` reaped it.
@@ -1058,7 +1088,8 @@ impl Daemon {
     #[cfg(all(test, unix))]
     fn child(&self) -> &Mutex<Child> {
         match &self.link {
-            Link::Stdio(child) | Link::Ssh { child, .. } => child,
+            Link::Stdio(process) => &process.child,
+            Link::Ssh { child, .. } => child,
             #[cfg(unix)]
             Link::Shared(_) => panic!("a shared daemon is no child of orcli"),
         }
@@ -1390,6 +1421,48 @@ pub(crate) mod tests {
         assert!(status.success(), "killed instead of exiting: {status:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_the_stuck_stdio_daemon_and_its_child_after_the_grace_period() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = stdio_daemon(
+            dir.path(),
+            "sleep 60 &\nprintf '%s\\n' \"$!\" > \"$1/child.pid\"\nwait\n",
+            |_| {},
+        );
+        let file = dir.path().join("child.pid");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake daemon did not start its child"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let started = Instant::now();
+        daemon.shutdown();
+        assert!(started.elapsed() >= EXIT_WAIT);
+        assert_eq!(daemon.status().unwrap().signal(), Some(libc::SIGKILL));
+        let file_pid = pid.to_string();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dead_or_zombie(&file_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped = dead_or_zombie(&file_pid);
+        if !stopped {
+            // SAFETY: this is the sleep process just started by the test fixture.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(stopped, "daemon child {pid} survived shutdown");
+    }
+
     /// Reads one byte to signal that the caller has started writing, then runs `body`.
     #[cfg(unix)]
     pub(crate) fn shell_daemon(data: &Path, body: &str) -> (Daemon, mpsc::Receiver<()>) {
@@ -1414,16 +1487,17 @@ pub(crate) mod tests {
         let log = data.join("orcharness-kerneld.log");
         // Execute the installed shell so a concurrent fork cannot hold its program open
         // for writing and cause ETXTBSY.
-        let mut child = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        command
             .arg("-c")
             .arg(body)
             .arg("fake-daemon")
             .arg(data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(std::fs::File::create(&log).unwrap());
+        own_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
         let client = Arc::new(Client::new(child.stdin.take().unwrap()));
         let output = child.stdout.take().unwrap();
         let reader = Arc::clone(&client);
@@ -1431,7 +1505,9 @@ pub(crate) mod tests {
             reader.read(output, on_event);
         });
         Daemon {
-            link: Link::Stdio(Mutex::new(child)),
+            link: Link::Stdio(StdioProcess {
+                child: Mutex::new(child),
+            }),
             client,
             data: Some(data.to_owned()),
             started: false,
