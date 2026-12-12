@@ -145,8 +145,11 @@ Use `--` before a draft that starts with a command name, as in `orcli -- status 
 Use `orcli --cd ../project` to work from another folder. In print mode and when resuming the
 latest session with `-c`, that folder plays the same role as the current working directory.
 
-An update leaves active daemon turns running. The CLI asks a daemon using the previous build
-to stop only when opening another connection. An explicit `orcli upgrade <version>` can
+The first local command that needs a daemon installs a compatible stable harness package
+when none is installed. It shows progress on standard error. An update leaves active
+daemon turns running. The CLI asks a daemon using the previous build to stop only when
+opening another connection. If the new harness fails to start and the last working package
+speaks the same RPC protocol, the CLI restores that package. An explicit `orcli upgrade <version>` can
 return an installer-managed CLI to an earlier published version and its compatible harness.
 
 Use `orcli sessions list --json` for session IDs, folders, titles, status, archive flags, and

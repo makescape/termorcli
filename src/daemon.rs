@@ -313,6 +313,7 @@ fn start_shared(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixS
             });
         }
         if Instant::now() >= deadline {
+            kill_group(&mut child);
             let seconds = START_WAIT.as_secs();
             let log = log.display();
             break Err(trf!(
@@ -391,6 +392,87 @@ impl Daemon {
         limit: Duration,
         on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
+        let Some(trial) = crate::update::StartupTrial::of(harness) else {
+            return Self::start_once(harness, data, on_incoming, limit, on_wait);
+        };
+        check_data_kind(data, harness.kind)?;
+        let incoming = Arc::new(Mutex::new(on_incoming));
+        let forward = Arc::clone(&incoming);
+        let queued = Arc::new(Mutex::new(Some(Vec::new())));
+        let buffer = Arc::clone(&queued);
+        let mut on_wait = Some(on_wait);
+        let mut notify = || {
+            if let Some(wait) = on_wait.take() {
+                wait();
+            }
+        };
+        let first = Self::start_once(
+            harness,
+            data,
+            move |message| {
+                let mut queue = buffer.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(queue) = queue.as_mut() {
+                    queue.push(message);
+                } else {
+                    forward.lock().unwrap_or_else(|p| p.into_inner())(message);
+                }
+            },
+            limit,
+            &mut notify,
+        );
+        match first {
+            Ok(daemon) => {
+                if let Ok(Ok(version)) = daemon
+                    .call_detached("server_version", Value::Null, limit)
+                    .recv()
+                {
+                    if let Some(version) = version.as_str() {
+                        trial.confirm(version);
+                    }
+                }
+                let mut queue = queued.lock().unwrap_or_else(|p| p.into_inner());
+                let mut forward = incoming.lock().unwrap_or_else(|p| p.into_inner());
+                for message in queue.take().unwrap_or_default() {
+                    forward(message);
+                }
+                Ok(daemon)
+            }
+            Err(error) => {
+                let prior = trial
+                    .roll_back()
+                    .map_err(|why| {
+                        trf!(
+                            "{error}\nCould not restore the previous harness: {why}",
+                            "{error}\nImpossible de rétablir le harness précédent : {why}"
+                        )
+                    })?
+                    .ok_or(error.clone())?;
+                let previous = prior.version.as_deref().unwrap_or_default();
+                eprintln!(
+                    "{}",
+                    trf!(
+                        "The new harness did not start ({error}). Restored harness {previous}.",
+                        "Le nouveau harness n’a pas démarré ({error}). Harness {previous} rétabli."
+                    )
+                );
+                Self::start_once(
+                    &prior,
+                    data,
+                    move |message| incoming.lock().unwrap_or_else(|p| p.into_inner())(message),
+                    limit,
+                    notify,
+                )
+            }
+        }
+    }
+
+    fn start_once(
+        harness: &Harness,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+        limit: Duration,
+        on_wait: impl FnOnce(),
+    ) -> Result<Self, String> {
         // Said once, whichever is slow: reaching the daemon (one started meanwhile waits
         // for the data folder) or its answer.
         let mut on_wait = Some(on_wait);
@@ -400,7 +482,14 @@ impl Daemon {
             }
         };
         let mut daemon = Self::open_waiting(harness, data, on_incoming, &mut said)?;
-        daemon.check(&harness.program, limit, said)?;
+        if let Err(error) = daemon.check(&harness.program, limit, said) {
+            if daemon.started() {
+                let _ = daemon
+                    .call_detached("server_shutdown_for_update", Value::Null, limit)
+                    .recv();
+            }
+            return Err(error);
+        }
         Ok(daemon)
     }
 

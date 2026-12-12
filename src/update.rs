@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The release list of the harness repository; `ORCLI_HARNESS_RELEASES` replaces it (tests,
-/// mirrors). Any address `curl` reads, `file://` included.
+/// mirrors). HTTPS downloads and local `file://` fixtures are supported.
 pub(crate) const RELEASES: &str =
     "https://api.github.com/repos/makescape/orcharness/releases?per_page=30";
 
@@ -76,7 +76,16 @@ pub(crate) fn sha256(path: &Path) -> Result<String, String> {
 
 pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
     let status = Command::new("curl")
-        .args(["-fsSL", "--retry", "2", "-o"])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https,file",
+            "--proto-redir",
+            "=https",
+            "--retry",
+            "2",
+            "-o",
+        ])
         .arg(to)
         .arg(url)
         .status()
@@ -204,8 +213,13 @@ pub(crate) fn newer(
 ) -> Result<Option<String>, String> {
     let root = home.join("harness");
     let build = choose(source, target, work)?.manifest.version;
+    package_name(&build)?;
     let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
-    Ok((current.trim() != build && !older_build(&build, current.trim())).then_some(build))
+    let failed = root.join(format!("startup-failed-{build}")).exists();
+    Ok(
+        (current.trim() != build && !older_build(&build, current.trim()) && !failed)
+            .then_some(build),
+    )
 }
 
 fn older_build(candidate: &str, current: &str) -> bool {
@@ -340,17 +354,93 @@ fn matches_package(folder: &Path, manifest: &Manifest, digest: &str) -> bool {
         && verify_package(folder, manifest).is_ok()
 }
 
-pub(crate) fn lock(root: &Path) -> Result<File, String> {
+fn lock_file(root: &Path) -> Result<File, String> {
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let lock = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(root.join("install.lock"))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn lock(root: &Path) -> Result<File, String> {
+    let lock = lock_file(root)?;
     lock.lock().map_err(|e| e.to_string())?;
     Ok(lock)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StartupTrial {
+    root: PathBuf,
+    candidate: String,
+    previous: String,
+}
+
+impl StartupTrial {
+    fn marker(root: &Path, candidate: &str) -> PathBuf {
+        root.join(format!("startup-trial-{candidate}"))
+    }
+
+    fn read(root: &Path, current: &str) -> Option<Self> {
+        package_name(current).ok()?;
+        let text = fs::read_to_string(Self::marker(root, current)).ok()?;
+        let (candidate, previous) = text.trim_end().split_once('\n')?;
+        if candidate != current || package_name(previous).is_err() || previous == candidate {
+            return None;
+        }
+        Some(Self {
+            root: root.into(),
+            candidate: candidate.into(),
+            previous: previous.into(),
+        })
+    }
+
+    pub(crate) fn of(harness: &install::Harness) -> Option<Self> {
+        let home = install::home().ok()?;
+        if install::installed(&home).as_ref().ok()? != harness {
+            return None;
+        }
+        Self::read(&home.join("harness"), harness.version.as_deref()?)
+    }
+
+    fn reserve(&self) -> Result<Option<File>, String> {
+        let lock = lock_file(&self.root)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        }
+        let current = fs::read_to_string(self.root.join("current")).map_err(|e| e.to_string())?;
+        Ok((Self::read(&self.root, current.trim()).as_ref() == Some(self)).then_some(lock))
+    }
+
+    pub(crate) fn confirm(&self, running: &str) {
+        if running == self.candidate {
+            if let Ok(Some(_lock)) = self.reserve() {
+                let _ = fs::remove_file(Self::marker(&self.root, &self.candidate));
+                let _ =
+                    fs::remove_file(self.root.join(format!("startup-failed-{}", self.candidate)));
+            }
+        }
+    }
+
+    pub(crate) fn roll_back(&self) -> Result<Option<install::Harness>, String> {
+        let Some(_lock) = self.reserve()? else {
+            return Ok(None);
+        };
+        let previous = install::package(&self.root.join(&self.previous))?;
+        let pointer = self.root.join("current.rollback");
+        fs::write(&pointer, format!("{}\n", self.previous)).map_err(|e| e.to_string())?;
+        fs::rename(&pointer, self.root.join("current")).map_err(|e| e.to_string())?;
+        let _ = fs::write(
+            self.root.join(format!("startup-failed-{}", self.candidate)),
+            [],
+        );
+        let _ = fs::remove_file(Self::marker(&self.root, &self.candidate));
+        Ok(Some(previous))
+    }
 }
 
 pub(crate) fn package_name(build: &str) -> Result<&Path, String> {
@@ -376,22 +466,39 @@ pub(crate) fn activate(
     let folder = root.join(build);
     let current = root.join("current");
     let previous = fs::read_to_string(&current).unwrap_or_default();
+    let previous_trial = StartupTrial::read(root, previous.trim());
+    let verified = previous_trial
+        .as_ref()
+        .map_or_else(|| previous.trim(), |trial| &trial.previous);
     let pointer = work.join("current.new");
     fs::write(&pointer, format!("{build}\n")).map_err(|e| e.to_string())?;
     let text = fs::read(staging.join("harness.json")).map_err(|e| e.to_string())?;
     let manifest: Manifest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    if package_name(verified).is_ok() && verified != build && previous.trim() != build {
+        let trial = work.join("startup-trial.new");
+        fs::write(&trial, format!("{build}\n{verified}\n")).map_err(|e| e.to_string())?;
+        fs::rename(trial, StartupTrial::marker(root, build)).map_err(|e| e.to_string())?;
+    }
     if matches_package(&folder, &manifest, &hex(&Sha256::digest(&text))) {
         commit(&pointer, &current)?;
     } else {
         let replaced = root.join(format!(".replaced.{}", std::process::id()));
         replace(staging, &folder, &replaced, || commit(&pointer, &current))?;
     }
+    if let Some(trial) = previous_trial
+        .as_ref()
+        .filter(|trial| trial.candidate != build)
+    {
+        let _ = fs::remove_file(StartupTrial::marker(root, &trial.candidate));
+    }
 
     // Keep the new and previous package. Pruning must not turn a committed update into an error.
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let kept =
-            name == build || name == previous.trim() || name.to_string_lossy().starts_with('.');
+        let kept = name == build
+            || name == previous.trim()
+            || name == verified
+            || name.to_string_lossy().starts_with('.');
         if !kept && entry.path().join("harness.json").is_file() {
             let _ = fs::remove_dir_all(entry.path());
         }

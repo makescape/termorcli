@@ -768,6 +768,13 @@ fn review_scope_usage() -> &'static str {
 
 /// The harness of this command: `--harness`, `ORCLI_HARNESS`, else the installed package.
 fn harness(options: &Options) -> Result<(install::Harness, PathBuf), String> {
+    harness_with_default(options, install::installed)
+}
+
+fn harness_with_default(
+    options: &Options,
+    default_package: impl FnOnce(&Path) -> Result<install::Harness, String>,
+) -> Result<(install::Harness, PathBuf), String> {
     let given = options.harness.clone().or_else(|| {
         std::env::var_os("ORCLI_HARNESS")
             .filter(|path| !path.is_empty())
@@ -775,7 +782,7 @@ fn harness(options: &Options) -> Result<(install::Harness, PathBuf), String> {
     });
     let harness = match given {
         Some(program) => install::selected(program),
-        None => install::installed(&install::home()?),
+        None => default_package(&install::home()?),
     }?;
     let data = match &options.data {
         Some(data) => data.clone(),
@@ -798,7 +805,7 @@ fn endpoint(options: &Options) -> Result<daemon::Endpoint, String> {
     if let Some(host) = &options.ssh {
         return Ok(daemon::Endpoint::Ssh(host.clone()));
     }
-    let (harness, data) = harness(options)?;
+    let (harness, data) = harness_with_default(options, install::ensure_installed)?;
     Ok(daemon::Endpoint::Local { harness, data })
 }
 

@@ -306,6 +306,23 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
     package(&root.join(name))
 }
 
+/// Installs the stable compatible package on the first command that starts a local daemon.
+pub fn ensure_installed(home: &Path) -> Result<Harness, String> {
+    let pointer = home.join("harness/current");
+    if std::fs::symlink_metadata(&pointer).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!(
+            "{}",
+            tr!(
+                "Installing the compatible stable harness package…",
+                "Installation du paquet harness stable compatible…"
+            )
+        );
+        eprintln!("{}", crate::update::update(home)?);
+    }
+    installed(home)
+}
+
 /// The package in `package`, read from its manifest; refused when it speaks another RPC
 /// protocol. The installers ask it of a package before it becomes the active one
 /// (`orcli check-package`).
