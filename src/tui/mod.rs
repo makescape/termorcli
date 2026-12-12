@@ -160,11 +160,14 @@ pub fn run(
         return Err(trf!("keys: {why}", "keys : {why}"));
     }
     app.boot();
-    // Updates, looked for now and every 10 minutes as OpenCode's TUI does (`update` setting).
+    // The local release cache shares the check across simultaneous interactive sessions.
     let updates = tx.clone();
     let policy = app.settings.chrome.update.unwrap_or_default();
+    let update_channel = app.settings.chrome.update_channel.unwrap_or_default();
     std::thread::spawn(move || {
-        crate::upgrade::watch(policy, |event| updates.send(Msg::Update(event)).is_ok())
+        crate::upgrade::watch(policy, update_channel, |event| {
+            updates.send(Msg::Update(event)).is_ok()
+        })
     });
     let keys = tx.clone();
     for event in pending {

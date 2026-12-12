@@ -1823,6 +1823,88 @@ fn status_and_call_emit_json_and_bad_commands_do_not_contact_the_daemon() {
 }
 
 #[test]
+fn status_and_doctor_read_local_update_metadata_without_running_curl() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("managed");
+    std::fs::create_dir_all(home.join("harness")).unwrap();
+    std::fs::create_dir(home.join("updates")).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        br#"{"updates":{"channel":"latest"}}"#,
+    )
+    .unwrap();
+    std::fs::write(home.join("harness/current"), "2.0.0+0000001\n").unwrap();
+    let cli_source = "file:///missing/cli.json";
+    let assets = "file:///missing/{tag}";
+    let harness_source = "file:///missing/harness.json";
+    let protocol = orcharness_rpc::PROTOCOL_VERSION;
+    let key = Sha256::digest(format!(
+        "{cli_source}\0{assets}\0{harness_source}\0{protocol}"
+    ));
+    let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        _ => return,
+    };
+    let cache = home
+        .join("updates")
+        .join(format!("{target}-latest-{key}.json"));
+    let data = json!({
+        "attempted_at": 123,
+        "checked_at": 123,
+        "available": {"orcli":"8.0.0-beta.3", "harness":"3.0.0-beta.2+1234567"},
+    });
+    std::fs::write(&cache, data.to_string()).unwrap();
+
+    let curl = dir.path().join("curl");
+    std::fs::write(
+        &curl,
+        "#!/bin/sh
+touch \"$ORCLI_CURL_PROBE\"
+exit 88
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(dir.path().to_owned()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    for command in ["status", "doctor"] {
+        let output = cli_with_daemon(dir.path())
+            .args([command, "--json", "--data"])
+            .arg(dir.path().join("data"))
+            .env("ORCLI_HOME", &home)
+            .env("ORCLI_RELEASES_LATEST", cli_source)
+            .env("ORCLI_RELEASE_URL", assets)
+            .env("ORCLI_HARNESS_RELEASES", harness_source)
+            .env("ORCLI_CURL_PROBE", dir.path().join("curl-ran"))
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["updates"],
+            json!({
+                "channel": "latest",
+                "orcliInstalled": env!("CARGO_PKG_VERSION"),
+                "harnessInstalled": "2.0.0+0000001",
+                "orcliAvailable": "8.0.0-beta.3",
+                "harnessAvailable": "3.0.0-beta.2+1234567",
+                "checkedAt": 123,
+            })
+        );
+    }
+    assert!(!dir.path().join("curl-ran").exists());
+    assert_eq!(std::fs::read_to_string(cache).unwrap(), data.to_string());
+}
+
+#[test]
 fn installation_location_falls_back_from_empty_variables_and_harness_flag_wins() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("user");

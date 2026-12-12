@@ -475,3 +475,65 @@ chmod +x "$base/$FIXTURE_PROGRAM"
     assert!(String::from_utf8_lossy(&rejected.stderr)
         .contains("missing orcli-aarch64-apple-darwin.tar.gz"));
 }
+
+#[test]
+fn a_preview_requires_opt_in_and_switching_back_does_not_downgrade() {
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stable = dir.path().join("stable");
+    let preview = dir.path().join("preview");
+    let home = dir.path().join("home");
+    let protocol = orcharness_rpc::PROTOCOL_VERSION;
+    let program = format!("#!/bin/sh\n[ \"$1\" = --rpc-protocol ] || exit 3\necho {protocol}\n");
+    harness_release_program(&stable, "v1.0.0", "1.0.0+0000001", &program);
+    harness_release_program(
+        &preview,
+        "v2.0.0-beta.10",
+        "2.0.0-beta.10+0000002",
+        &program,
+    );
+    let read = |folder: &Path| {
+        let releases: Value =
+            serde_json::from_slice(&std::fs::read(folder.join("releases.json")).unwrap()).unwrap();
+        releases[0].clone()
+    };
+    let mut preview = read(&preview);
+    preview["prerelease"] = Value::Bool(true);
+    let release_list = dir.path().join("releases.json");
+    std::fs::write(
+        &release_list,
+        serde_json::json!([preview, read(&stable)]).to_string(),
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .args(args)
+            .env("HOME", dir.path())
+            .env("ORCLI_HOME", &home)
+            .env_remove("ORCLI_PROFILE")
+            .env(
+                "ORCLI_HARNESS_RELEASES",
+                format!("file://{}", release_list.display()),
+            )
+            .env("ORCLI_LANG", "en")
+            .output()
+            .unwrap()
+    };
+    let current = || std::fs::read_to_string(home.join("harness/current")).unwrap();
+    let installed = cli(&["upgrade", "harness"]);
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert_eq!(current().trim(), "1.0.0+0000001");
+    assert!(cli(&["upgrade", "harness", "--channel", "latest"])
+        .status
+        .success());
+    assert_eq!(current().trim(), "2.0.0-beta.10+0000002");
+    assert!(cli(&["upgrade", "harness", "--channel", "stable"])
+        .status
+        .success());
+    assert_eq!(current().trim(), "2.0.0-beta.10+0000002");
+}

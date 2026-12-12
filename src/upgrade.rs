@@ -2,7 +2,7 @@
 //! its own releases, then its harness (`harness update`), so that the two still speak one RPC
 //! protocol.
 //!
-//! Without a version it takes the release GitHub calls latest; a version published as orcli (`0.1.0-beta.7` or
+//! Without a version it takes the newest release in the selected channel; an explicit version (`0.1.0-beta.7` or
 //! `v…`) installs that release, older included. A orcli already at that version only updates
 //! its harness. A orcli built from the sources (`scripts/install.sh`; only
 //! `scripts/package-release.sh` sets `ORCLI_RELEASE_BUILD`) is never replaced, as OpenCode
@@ -12,12 +12,16 @@
 //! The new orcli is checked against the release's `SHA256SUMS`, then stages its harness
 //! itself (`harness update`: the harness of its own protocol). The installed binary and
 //! harness pointer are switched together, with rollback on a refused switch.
-use crate::update::{self, Staging};
+mod cache;
+
+use crate::update::{self, Channel, Staging};
 use serde::Deserialize;
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LATEST: &str = "https://api.github.com/repos/makescape/orcli/releases/latest";
+const RELEASES: &str = "https://api.github.com/repos/makescape/orcli/releases?per_page=30";
 const DOWNLOAD: &str = "https://github.com/makescape/orcli/releases/download";
 
 /// Where releases are read: GitHub, or what the environment names (tests, mirrors).
@@ -31,6 +35,13 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
+    fn client_metadata(&self, channel: Channel) -> &str {
+        match (channel, self.latest.as_str()) {
+            (Channel::Latest, LATEST) => RELEASES,
+            _ => &self.latest,
+        }
+    }
+
     fn from_env() -> Self {
         let var =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
@@ -53,8 +64,63 @@ pub(crate) struct Own<'a> {
 }
 
 #[derive(Deserialize)]
-struct Latest {
+struct Release {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    assets: Option<Vec<Asset>>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Releases {
+    Single(Release),
+    List(Vec<Release>),
+}
+
+fn released(
+    sources: &Sources,
+    target: &str,
+    work: &Path,
+    channel: Channel,
+) -> Result<String, String> {
+    let source = sources.client_metadata(channel);
+    let path = work.join("orcli-releases.json");
+    update::fetch_metadata(source, &path)?;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let releases = match serde_json::from_slice(&bytes).map_err(|e| e.to_string())? {
+        Releases::Single(release) => vec![release],
+        Releases::List(releases) => releases,
+    };
+    let archive = format!("orcli-{target}.tar.gz");
+    releases
+        .into_iter()
+        .filter(|release| {
+            !release.draft
+                && release.tag_name.starts_with('v')
+                && channel.admits(&release.tag_name, release.prerelease)
+                && release.assets.as_ref().is_none_or(|assets| {
+                    [archive.as_str(), "SHA256SUMS"]
+                        .iter()
+                        .all(|name| assets.iter().any(|asset| asset.name == *name))
+                })
+        })
+        .max_by(|a, b| update::compare(&a.tag_name, &b.tag_name).unwrap_or(Ordering::Equal))
+        .map(|release| release.tag_name[1..].to_owned())
+        .ok_or_else(|| {
+            let channel = channel.name();
+            trf!(
+                "no orcli release for {target} on the {channel} channel",
+                "aucune release orcli pour {target} sur le canal {channel}"
+            )
+        })
 }
 
 fn own() -> Result<Own<'static>, String> {
@@ -65,11 +131,11 @@ fn own() -> Result<Own<'static>, String> {
     })
 }
 
-/// Checks and installs take turns, as OpenCode's: two installs never overlap in one orcli.
+/// Commands in this process take turns when staging an install.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `orcli upgrade [<version>]`: what happened, one line each.
-pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Upgraded, String> {
+pub fn upgrade(home: &Path, wanted: Option<&str>, channel: Channel) -> Result<Upgraded, String> {
     let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     upgrade_from(
         home,
@@ -77,11 +143,12 @@ pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Upgraded, String> {
         &Sources::from_env(),
         update::target()?,
         &own()?,
+        channel,
     )
 }
 
 /// Check releases without touching the installation or starting its daemon.
-pub fn check(home: &Path) -> Result<String, String> {
+pub fn check(home: &Path, channel: Channel) -> Result<String, String> {
     let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let own = own()?;
     let version = own.version;
@@ -94,14 +161,20 @@ pub fn check(home: &Path) -> Result<String, String> {
         "Installed: orcli {version}, harness {installed}",
         "Installation actuelle : orcli {version}, harness {installed}"
     );
-    let available = match check_from(home, &Sources::from_env(), update::target()?, &own)? {
+    let (found, errors) = discover(&Sources::from_env(), update::target()?, channel);
+    let available = match found.notice(home, &own) {
         Some(available) => trf!(
             "Update available: {available}",
             "Mise à jour disponible : {available}"
         ),
+        None if !errors.is_empty() => return Err(format!("{current}\n{}", errors.join("\n"))),
         None => tr!("Already up to date.", "Déjà à jour.").to_owned(),
     };
-    Ok(format!("{current}\n{available}"))
+    Ok([current, available]
+        .into_iter()
+        .chain(errors)
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// When orcli looks for updates: OpenCode's `update` setting, `notify` by default.
@@ -129,73 +202,75 @@ impl Policy {
     }
 }
 
-/// What is newer than what runs, as `orcli X · harness Y`; None when both are current.
-pub(crate) fn check_from(
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+struct Available {
+    orcli: Option<String>,
+    harness: Option<String>,
+}
+
+impl Available {
+    fn notice(&self, home: &Path, own: &Own) -> Option<String> {
+        let mut newer = Vec::new();
+        if let Some(version) = self.orcli.as_deref().filter(|v| later(v, own.version)) {
+            if own.release_build {
+                newer.push(format!("orcli {version}"));
+            } else {
+                newer.push(format!("orcli {version} (scripts/install.sh)"));
+            }
+        }
+        if let Some(build) = self
+            .harness
+            .as_deref()
+            .and_then(|build| update::newer(home, build))
+        {
+            newer.push(format!("harness {build}"));
+        }
+        (!newer.is_empty()).then(|| newer.join(" · "))
+    }
+}
+
+fn discover(sources: &Sources, target: &str, channel: Channel) -> (Available, Vec<String>) {
+    let work = match tempfile::tempdir() {
+        Ok(work) => work,
+        Err(error) => return (Available::default(), vec![error.to_string()]),
+    };
+    let mut errors = Vec::new();
+    let mut tried = |result| match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            errors.push(error);
+            None
+        }
+    };
+    let orcli = tried(released(sources, target, work.path(), channel));
+    let harness = tried(update::latest(
+        &sources.harness,
+        target,
+        work.path(),
+        channel,
+    ));
+    (Available { orcli, harness }, errors)
+}
+
+#[cfg(all(test, unix))]
+fn check_from(
     home: &Path,
     sources: &Sources,
     target: &str,
     own: &Own,
 ) -> Result<Option<String>, String> {
-    let mut newer = Vec::new();
-    let work = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let path = work.path().join("latest.json");
-    update::fetch(&sources.latest, &path)?;
-    let text = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let latest: Latest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
-    let version = latest.tag_name.trim_start_matches('v');
-    match own.release_build {
-        true if later(version, own.version) => newer.push(format!("orcli {version}")),
-        // A source build is never replaced, but hears of a newer release (one built from a
-        // `main` ahead of the latest release hears nothing), and how to get it.
-        false if later(version, own.version) => {
-            newer.push(format!("orcli {version} (scripts/install.sh)"))
-        }
-        _ => {}
+    let (found, errors) = discover(sources, target, Channel::Stable);
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
     }
-    if let Some(build) = update::newer(home, &sources.harness, target, work.path())? {
-        newer.push(format!("harness {build}"));
-    }
-    Ok((!newer.is_empty()).then(|| newer.join(" · ")))
+    Ok(found.notice(home, own))
 }
 
-/// Whether version `a` comes after `b` by SemVer: `0.1.0-beta.10` after `0.1.0-beta.9`, a release
-/// after its prereleases. A version that does not parse is never later.
 fn later(a: &str, b: &str) -> bool {
-    type Parsed<'a> = ((u64, u64, u64), Option<Vec<&'a str>>);
-    fn parse(version: &str) -> Option<Parsed<'_>> {
-        let (core, pre) = match version.split_once('-') {
-            Some((core, pre)) => (core, Some(pre.split('.').collect())),
-            None => (version, None),
-        };
-        let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-        let core = (parts.next()??, parts.next()??, parts.next()??);
-        parts.next().is_none().then_some((core, pre))
-    }
-    let (Some((a_core, a_pre)), Some((b_core, b_pre))) = (parse(a), parse(b)) else {
-        return false;
-    };
-    if a_core != b_core {
-        return a_core > b_core;
-    }
-    match (a_pre, b_pre) {
-        (None, Some(_)) => true,
-        (_, None) => false,
-        (Some(a), Some(b)) => {
-            for (x, y) in a.iter().zip(&b) {
-                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
-                    (Ok(x), Ok(y)) => x.cmp(&y),
-                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                    (Err(_), Err(_)) => x.cmp(y),
-                };
-                if order != std::cmp::Ordering::Equal {
-                    return order == std::cmp::Ordering::Greater;
-                }
-            }
-            a.len() > b.len()
-        }
-    }
+    update::compare(a, b) == Some(Ordering::Greater)
 }
+
+pub(crate) use cache::cached_report;
 
 /// What the background check says to the interface.
 #[derive(Debug, PartialEq)]
@@ -208,48 +283,40 @@ pub enum Event {
     Installed(Result<Upgraded, String>),
 }
 
-/// How often a running orcli looks again, as OpenCode.
-const EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-/// Looks for updates now and every 10 minutes, as OpenCode's TUI does, and installs them under
-/// `auto`. Stops when `send` says the interface is gone. A failed check says nothing: the next
-/// one tries again (OpenCode logs it). `ORCLI_DISABLE_AUTOUPDATE=1` turns it off, as
-/// `OPENCODE_DISABLE_AUTOUPDATE`.
-pub fn watch(policy: Policy, send: impl Fn(Event) -> bool) {
+/// Polls the local cache while the TUI is open. The cache coordinates network checks
+/// across all processes. Stops when the interface declines a notification.
+pub fn watch(policy: Policy, channel: Channel, send: impl Fn(Event) -> bool) {
     let disabled = std::env::var("ORCLI_DISABLE_AUTOUPDATE")
         .is_ok_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true"));
     if policy == Policy::Disable || disabled {
         return;
     }
-    // What was said or installed already: the program that runs keeps its version after an
-    // install, so the same finding comes back until the next start (OpenCode keeps it too).
+    let Ok((home, target, own)) =
+        crate::install::home().and_then(|home| Ok((home, update::target()?, own()?)))
+    else {
+        return;
+    };
+    let sources = Sources::from_env();
+    let cache = cache::Cache::new(&home, &sources, target, channel);
     let mut known = None;
     loop {
-        let found = {
-            let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            crate::install::home().and_then(|home| {
-                check_from(&home, &Sources::from_env(), update::target()?, &own()?)
-            })
-        };
+        let found = cache.refresh(|| discover(&sources, target, channel).0);
         if let Some(what) = found
-            .ok()
-            .flatten()
+            .notice(&home, &own)
             .filter(|what| known.as_ref() != Some(what))
         {
             let delivered = match policy {
-                Policy::Auto => {
+                Policy::Auto if cache.claim_auto() => {
                     let installed = send(Event::Installing(what.clone()))
-                        .then(|| crate::install::home().and_then(|home| upgrade(&home, None)));
-                    match installed {
-                        Some(result) => {
-                            if result.is_ok() {
-                                known = Some(what);
-                            }
-                            send(Event::Installed(result))
+                        .then(|| upgrade(&home, None, channel));
+                    installed.is_some_and(|result| {
+                        if result.is_ok() {
+                            known = Some(what);
                         }
-                        None => false,
-                    }
+                        send(Event::Installed(result))
+                    })
                 }
+                Policy::Auto => true,
                 _ => {
                     known = Some(what.clone());
                     send(Event::Available(what))
@@ -259,7 +326,7 @@ pub fn watch(policy: Policy, send: impl Fn(Event) -> bool) {
                 return;
             }
         }
-        std::thread::sleep(EVERY);
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }
 
@@ -277,13 +344,14 @@ pub(crate) fn upgrade_from(
     sources: &Sources,
     target: &str,
     own: &Own,
+    channel: Channel,
 ) -> Result<Upgraded, String> {
     let active = || {
         let current = std::fs::read_to_string(home.join("harness/current")).unwrap_or_default();
         current.trim().to_owned()
     };
     let before = active();
-    let (lines, replaced) = steps(home, wanted, sources, target, own)?;
+    let (lines, replaced) = steps(home, wanted, sources, target, own, channel)?;
     let mut installed: Vec<String> = replaced
         .map(|version| format!("orcli {version}"))
         .into_iter()
@@ -302,26 +370,27 @@ fn steps(
     sources: &Sources,
     target: &str,
     own: &Own,
+    channel: Channel,
 ) -> Result<(Vec<String>, Option<String>), String> {
     std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let work = Staging(home.join(format!(".upgrade.{}", std::process::id())));
     std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
     let version = match wanted {
-        Some(version) => version.trim().trim_start_matches('v').to_owned(),
-        None => {
-            let path = work.0.join("latest.json");
-            update::fetch(&sources.latest, &path)?;
-            let text = std::fs::read(&path).map_err(|e| e.to_string())?;
-            let latest: Latest = serde_json::from_slice(&text).map_err(|e| {
-                let source = &sources.latest;
-                trf!("{source}: unreadable ({e})", "{source} : illisible ({e})")
+        Some(version) => {
+            let version = version.trim();
+            update::Version::parse(version).ok_or_else(|| {
+                trf!(
+                    "invalid orcli version: {version}",
+                    "version orcli invalide : {version}"
+                )
             })?;
-            latest.tag_name.trim_start_matches('v').to_owned()
+            version.strip_prefix('v').unwrap_or(version).to_owned()
         }
+        None => released(sources, target, &work.0, channel)?,
     };
     let current = own.version;
     if version == current || (wanted.is_none() && !later(&version, current)) {
-        let harness = update::update_from(home, &sources.harness, target)?;
+        let harness = update::update_from(home, &sources.harness, target, channel)?;
         return Ok((
             vec![
                 trf!(
@@ -334,7 +403,7 @@ fn steps(
         ));
     }
     if !own.release_build {
-        let harness = update::update_from(home, &sources.harness, target)?;
+        let harness = update::update_from(home, &sources.harness, target, channel)?;
         return Ok((
             vec![
                 trf!(
@@ -403,7 +472,13 @@ fn steps(
         ));
     };
 
-    let harness = install_pair(home, &new, &sources.harness)?;
+    let harness = install_pair(
+        home,
+        &new,
+        &sources.harness,
+        channel,
+        wanted.is_none().then_some(version.as_str()),
+    )?;
     Ok((
         vec![
             trf!("orcli {current} → {version}", "orcli {current} → {version}"),
@@ -416,10 +491,22 @@ fn steps(
 /// Used by the public installers after verifying the CLI archive checksum.
 pub(crate) fn install_release(home: &Path) -> Result<String, String> {
     let candidate = std::env::current_exe().map_err(|e| e.to_string())?;
-    install_pair(home, &candidate, &Sources::from_env().harness)
+    install_pair(
+        home,
+        &candidate,
+        &Sources::from_env().harness,
+        Channel::Stable,
+        None,
+    )
 }
 
-fn install_pair(home: &Path, new: &Path, source: &str) -> Result<String, String> {
+fn install_pair(
+    home: &Path,
+    new: &Path,
+    source: &str,
+    channel: Channel,
+    automatic_version: Option<&str>,
+) -> Result<String, String> {
     let root = home.join("harness");
     let _lock = update::lock(&root)?;
     let bin = home.join("bin");
@@ -432,6 +519,17 @@ fn install_pair(home: &Path, new: &Path, source: &str) -> Result<String, String>
             "{installed} est un dossier"
         ));
     }
+    if let Some(version) = automatic_version {
+        // Another process may have replaced the running orcli while it was downloading.
+        if let Some(installed) =
+            installed_version(&installed).filter(|installed| later(installed, version))
+        {
+            return Err(trf!(
+                "upgrade refused: installed orcli {installed} is newer than {version}",
+                "mise à jour refusée : orcli {installed} est déjà installé et plus récent que {version}"
+            ));
+        }
+    }
     let pid = std::process::id();
     let work = Staging(home.join(format!(".install.{pid}")));
     std::fs::create_dir(&work.0).map_err(|e| e.to_string())?;
@@ -440,10 +538,23 @@ fn install_pair(home: &Path, new: &Path, source: &str) -> Result<String, String>
 
     // Let the candidate select, download and verify the harness using its own RPC protocol.
     // Its temporary home keeps the real harness pointer untouched until both files are ready.
-    let harness = Command::new(new)
+    let new = std::path::absolute(new).map_err(|e| e.to_string())?;
+    let candidate = || {
+        let mut command = Command::new(&new);
+        command
+            .current_dir(&work.0)
+            .env("ORCLI_HOME", &work.0)
+            .env_remove("ORCLI_PROFILE");
+        command
+    };
+    let mut updater = candidate();
+    updater
         .args(["harness", "update"])
-        .env("ORCLI_HOME", &work.0)
-        .env("ORCLI_HARNESS_RELEASES", source)
+        .env("ORCLI_HARNESS_RELEASES", source);
+    if channel == Channel::Latest {
+        updater.args(["--channel", channel.name()]);
+    }
+    let harness = updater
         .output()
         .map_err(|e| format!("{}: {e}", new.display()))?;
     let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
@@ -475,12 +586,46 @@ fn install_pair(home: &Path, new: &Path, source: &str) -> Result<String, String>
     let build = current.trim();
     let package = packages.join(update::package_name(build)?);
     let old = bin.join(format!(".orcli.replaced.{pid}"));
+    let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
+    let current = current.trim();
+    if automatic_version.is_some() && update::older_build(build, current) {
+        let root = std::path::absolute(&root).map_err(|e| e.to_string())?;
+        let verified = candidate()
+            .arg("check-package")
+            .arg(root.join(update::package_name(current)?))
+            .output()
+            .map_err(|e| e.to_string())?
+            .status
+            .success();
+        if !verified {
+            return Err(trf!(
+                "upgrade refused: the new orcli cannot use harness {current} and would require a downgrade to {build}",
+                "mise à jour refusée : le nouveau orcli ne peut pas utiliser le harness {current} et exigerait un retour à {build}"
+            ));
+        }
+        update::replace(&staged_cli, &installed, &old, || Ok(()))?;
+        return Ok(trf!(
+            "kept harness {current}, newer than available release {build}",
+            "harness {current} conservé, plus récent que la release disponible {build}"
+        ));
+    }
     update::activate(&root, &work.0, &package, build, |pointer, current| {
         update::replace(&staged_cli, &installed, &old, || {
             std::fs::rename(pointer, current).map_err(|e| e.to_string())
         })
     })?;
     Ok(said(&harness.stdout))
+}
+
+fn installed_version(program: &Path) -> Option<String> {
+    let output = Command::new(program).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let version = text.trim().strip_prefix("orcli ")?;
+    update::Version::parse(version)?;
+    Some(version.to_owned())
 }
 
 fn program_name() -> &'static str {
@@ -581,6 +726,7 @@ echo '{said}'
                 &sources(dir.path(), "unused".into()),
                 TARGET,
                 &own,
+                Channel::Stable,
             )
         })
         .unwrap();
@@ -613,6 +759,7 @@ echo '{said}'
                     &sources(dir.path(), "unused".into()),
                     TARGET,
                     &own,
+                    Channel::Stable,
                 )
             })
         };
@@ -649,7 +796,14 @@ echo '{said}'
             program: program.clone(),
         };
         let said = i18n::with(i18n::Lang::En, || {
-            upgrade_from(&home, None, &sources, TARGET, &source_build)
+            upgrade_from(
+                &home,
+                None,
+                &sources,
+                TARGET,
+                &source_build,
+                Channel::Stable,
+            )
         })
         .unwrap();
         assert!(
@@ -666,7 +820,14 @@ echo '{said}'
             program: program.clone(),
         };
         let said = i18n::with(i18n::Lang::En, || {
-            upgrade_from(&home, Some("v0.2.0"), &sources, TARGET, &same)
+            upgrade_from(
+                &home,
+                Some("v0.2.0"),
+                &sources,
+                TARGET,
+                &same,
+                Channel::Stable,
+            )
         })
         .unwrap();
         assert_eq!(said.lines[0], "orcli 0.2.0 is already installed");
@@ -726,6 +887,75 @@ echo '{said}'
     }
 
     #[test]
+    fn the_cli_preview_requires_opt_in_and_release_assets_for_this_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = sources(dir.path(), "unused".into());
+        let eligible = |tag, draft, prerelease, assets: Vec<&str>| {
+            serde_json::json!({
+                "tag_name": tag, "draft": draft, "prerelease": prerelease,
+                "assets": assets.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            })
+        };
+        let archive = format!("orcli-{TARGET}.tar.gz");
+        let assets = vec![archive.as_str(), "SHA256SUMS"];
+        let listed = [
+            eligible("v4.0.0", false, false, vec!["SHA256SUMS"]),
+            eligible("v3.0.0", true, false, assets.clone()),
+            eligible("v2.0.0-beta.9", false, true, assets.clone()),
+            eligible("v2.0.0-beta.10", false, false, assets.clone()),
+            eligible("v1.0.0", false, false, assets),
+        ];
+        std::fs::write(
+            dir.path().join("latest.json"),
+            serde_json::to_vec(&listed).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            released(&source, TARGET, dir.path(), Channel::Stable).unwrap(),
+            "1.0.0"
+        );
+        assert_eq!(
+            released(&source, TARGET, dir.path(), Channel::Latest).unwrap(),
+            "2.0.0-beta.10"
+        );
+    }
+
+    #[test]
+    fn an_automatic_pair_update_preserves_a_newer_harness_if_incompatible() {
+        let dir = tempfile::tempdir().unwrap();
+        release(dir.path(), "0.2.0", Some("older harness"));
+        let (home, program) = home(dir.path(), "original orcli");
+        let root = home.join("harness");
+        std::fs::create_dir(&root).unwrap();
+        let pin = "10.0.0-beta.1+0000001\n";
+        std::fs::write(root.join("current"), pin).unwrap();
+        let own = Own {
+            version: "0.1.0",
+            release_build: true,
+            program: program.clone(),
+        };
+        let sources = sources(dir.path(), "unused".into());
+        let result = i18n::with(i18n::Lang::En, || {
+            upgrade_from(&home, None, &sources, TARGET, &own, Channel::Stable)
+        });
+        let refusal = result.unwrap_err();
+        assert!(refusal.contains("would require a downgrade"), "{refusal}");
+        assert_eq!(std::fs::read_to_string(root.join("current")).unwrap(), pin);
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "original orcli");
+
+        let explicit = upgrade_from(
+            &home,
+            Some("0.2.0"),
+            &sources,
+            TARGET,
+            &own,
+            Channel::Stable,
+        )
+        .unwrap();
+        assert_eq!(explicit.installed, ["orcli 0.2.0", "harness 9.9.9"]);
+    }
+
+    #[test]
     fn later_follows_semver_prereleases() {
         assert!(later("0.1.0-beta.10", "0.1.0-beta.9"));
         assert!(later("0.1.0", "0.1.0-beta.9"));
@@ -737,7 +967,7 @@ echo '{said}'
 
     #[test]
     fn a_disabled_policy_never_looks() {
-        watch(Policy::Disable, |_| {
+        watch(Policy::Disable, Channel::Stable, |_| {
             panic!("a disabled watch said something")
         });
     }
@@ -761,6 +991,7 @@ echo '{said}'
                 &sources(dir.path(), "unused".into()),
                 TARGET,
                 &own,
+                Channel::Stable,
             )
         })
         .unwrap_err();

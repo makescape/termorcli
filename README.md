@@ -130,12 +130,11 @@ orcli mcp logout <name>    Removes the OAuth credentials of an MCP server
 orcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
 orcli check-package <dir>  Whether this orcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
-orcli harness update       Installs the newest harness published on the releases of makescape/orcharness
-                               that speaks this orcli's RPC protocol, checked against its SHA256SUMS
-                               and harness.json; the previous package stays in harness/
-orcli upgrade [<version>]  Updates orcli from its releases, then its harness, as `opencode upgrade`
-                               (alias: update). An orcli build from the sources only updates its harness
-orcli update --check       Shows installed versions and whether an update is available without installing it
+orcli upgrade harness [--channel stable|latest]
+                           Updates the harness for this orcli's RPC protocol (alias: harness update)
+orcli upgrade [<version>]  Updates orcli and its harness (alias: update). An orcli build from the
+                               sources only updates its harness
+orcli update --check       Checks release metadata online without modifying the installation
 ```
 
 Pass a prompt without `-p` to open the interactive composer with an editable draft, for example
@@ -471,18 +470,43 @@ by the harness when available.
 
 ### Updates
 
-As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer orcli
-release and a newer harness of its RPC protocol. A build from the sources is never replaced: it hears of a
-newer release only (`orcli 0.1.0 (scripts/install.sh)`), to rebuild it. `update` in `config.json` (or a profile) says what it does then:
+An open session checks orcli and compatible harness releases in the background. Sessions
+sharing an installation make at most one automatic check per hour for the same channel,
+target and release sources. `status` and `doctor` show the selected channel and the installed
+and available versions for the local installation. Available versions come from the local
+cache and may be unknown until a check succeeds. Their JSON output includes an `updates`
+object. Run `orcli update --check` to check the release metadata immediately without writing
+to the installation.
+
+Set the release channel and update policy in your user `config.json` or in a user profile.
+
+```json
+{
+  "update": "notify",
+  "updates": { "channel": "stable" }
+}
+```
+
+| Channel | Eligible releases |
+| --- | --- |
+| `stable` (default) | Published releases without a prerelease tag |
+| `latest` | Published releases including prereleases |
+
+Choose a channel for a single command with `orcli upgrade harness --channel latest` or
+`orcli upgrade --channel latest`. Switching back to `stable` keeps a newer installed
+version. To select a specific CLI release, run `orcli upgrade <version>`. This uses a
+stable harness by default so that older CLIs can perform their update.
 
 | `update` | What happens |
 | --- | --- |
-| `notify` (default) | the footer says it once, the sidebar keeps it; `/update` (`/upgrade`, `/maj`) installs it |
-| `auto` | it is installed in the background; the sidebar says to restart orcli to use it |
-| `disable` | nothing is looked for |
+| `notify` (default) | The footer and sidebar announce the update. `/update` (`/upgrade`, `/maj`) installs it. |
+| `auto` | The update is installed in the background. Restart orcli to use it. |
+| `disable` | Background checks are disabled. |
 
-`ORCLI_DISABLE_AUTOUPDATE=1` turns the check off, as `OPENCODE_DISABLE_AUTOUPDATE`. Outside a
-session, `orcli upgrade` does the same install (see Commands).
+`ORCLI_DISABLE_AUTOUPDATE=1` also disables background checks. A build from source shows
+the available orcli release and the command to rebuild. Run `orcli upgrade` to update its
+harness. Release metadata and integrity checks are described in [Preparing the orcli
+release packages](docs/release-packages.md).
 
 ### When an engine cannot be used
 

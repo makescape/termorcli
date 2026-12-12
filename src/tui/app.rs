@@ -2273,9 +2273,10 @@ impl App {
         };
         self.update = Some(UpdateNotice::Installing(what));
         let tx = self.tx.clone();
+        let channel = self.settings.chrome.update_channel.unwrap_or_default();
         std::thread::spawn(move || {
-            let result =
-                crate::install::home().and_then(|home| crate::upgrade::upgrade(&home, None));
+            let result = crate::install::home()
+                .and_then(|home| crate::upgrade::upgrade(&home, None, channel));
             let _ = tx.send(Msg::Update(crate::upgrade::Event::Installed(result)));
         });
     }

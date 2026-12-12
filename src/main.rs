@@ -72,7 +72,7 @@ orcli <command> [options]
                          name two agents declare differently (the source mcp list shows)
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <path>   Check the installed harness package or Bash binary (installers)
-  harness update         Install the newest published harness of this orcli's RPC protocol
+  upgrade harness        Update only the compatible harness (alias: harness update)
   upgrade [<version>]    Update orcli and its harness from their releases (alias: update)
                          Add --check to check for updates without installing them
   help, --help, -h       This help
@@ -107,12 +107,13 @@ Options
   --ephemeral            With -p, run a fresh session without keeping it for resume
   --archived             With -p, archive the session when the turn ends (Kernel)
   -i, --image <file>     Attach an image to a -p turn (repeatable, Kernel)
-  --json                 status: raw harness_status; doctor: every raw answer; -p or review: one JSON object
+  --json                 status: harness_status and local updates; doctor: diagnostics and local updates; -p or review: one JSON object
                          A JSON array for sessions list. A JSON file for sessions export
   --json-stream          -p: live JSON events, one object per line, then the result
   --output-schema <file> -p: validate the final JSON reply against a schema (Kernel Codex)
   -o, --output <file>    Destination file for sessions export, -p, or review
   --debug                Keep every RPC line in <orcli folder>/debug.log (also ORCLI_DEBUG=1)
+  --channel <name>       Update channel: stable (default) or latest
   --version              Version of orcli",
         "\
 orcli [options]            Ouvre une session interactive dans le dossier courant
@@ -154,7 +155,7 @@ orcli <commande> [options]
                          nom que deux agents déclarent différemment (la source qu’affiche mcp list)
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Vérifie le paquet du harness ou le binaire Bash (installeurs)
-  harness update         Installe le dernier harness publié du protocole RPC de ce orcli
+  upgrade harness        Met à jour uniquement le harness compatible (alias : harness update)
   upgrade [<version>]    Met à jour orcli et son harness depuis leurs releases (alias : update)
                          Ajoute --check pour vérifier les mises à jour sans les installer
   help, --help, -h       Cette aide
@@ -189,12 +190,13 @@ Options
   --ephemeral            Avec -p, lance une nouvelle session sans la conserver pour la reprise
   --archived             Avec -p, archive la session à la fin du tour (Kernel)
   -i, --image <fichier>  Joint une image à un tour -p (répétable, Kernel)
-  --json                 status : réponse brute de harness_status ; doctor : réponses brutes ; -p ou review : un objet JSON
+  --json                 status : réponse de harness_status et mises à jour locales ; doctor : diagnostic et mises à jour locales ; -p ou review : un objet JSON
                          Un tableau JSON pour sessions list. Un fichier JSON pour sessions export
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
   --output-schema <JSON> -p : valide la réponse finale selon le schéma du fichier (Kernel Codex)
   -o, --output <fichier> Destination de sessions export, -p ou review
   --debug                Garde chaque ligne RPC dans <dossier de orcli>/debug.log (aussi ORCLI_DEBUG=1)
+  --channel <nom>        Canal de mise à jour : stable (par défaut) ou latest
   --version              Version de orcli"
     );
     let config = configuration_location();
@@ -250,6 +252,7 @@ struct Options {
     force: bool,
     yes: bool,
     check_update: bool,
+    update_channel: Option<update::Channel>,
     confirm: bool,
     print: bool,
     initial_prompt: Option<String>,
@@ -440,6 +443,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--force" => options.force = true,
             "--yes" => options.yes = true,
             "--check" => options.check_update = true,
+            "--channel" => {
+                let name = value()?;
+                options.update_channel = Some(
+                    update::Channel::of(&name)
+                        .ok_or_else(|| unknown("--channel", &name, &update::Channel::NAMES))?,
+                );
+            }
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
             "-h" | "--help" if options.print => options.positional.push(arg),
@@ -599,6 +609,24 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         return Err(tr!(
             "--yes needs sessions delete",
             "--yes demande sessions delete"
+        )
+        .to_owned());
+    }
+    if options.update_channel.is_some()
+        && (options.print
+            || !matches!(
+                options
+                    .positional
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                ["upgrade" | "update"] | ["upgrade" | "update", _] | ["harness", "update"]
+            ))
+    {
+        return Err(tr!(
+            "--channel requires an update command",
+            "--channel demande une commande de mise à jour"
         )
         .to_owned());
     }
@@ -859,9 +887,19 @@ fn status(options: &Options) -> Result<(), String> {
     let endpoint = endpoint(options)?;
     let daemon = endpoint.start(|_| {})?;
     let version = daemon.call("server_version", Value::Null)?;
-    let status = daemon.call("harness_status", Value::Null)?;
+    let mut status = daemon.call("harness_status", Value::Null)?;
+    let updates = upgrade::cached_report(
+        install::home().ok().as_deref(),
+        options.chrome.update_channel.unwrap_or_default(),
+    );
     if options.json {
-        say(status);
+        let updates = serde_json::json!(updates);
+        if let Some(fields) = status.as_object_mut() {
+            fields.insert("updates".into(), updates);
+            say(status);
+        } else {
+            say(serde_json::json!({"status": status, "updates": updates}));
+        }
         return Ok(());
     }
     let unknown = tr!("unknown", "inconnu");
@@ -874,6 +912,9 @@ fn status(options: &Options) -> Result<(), String> {
     let row = |label: &str, value: &dyn std::fmt::Display| say(format_args!("{label:<13}{value}"));
     row("orcli", &env!("CARGO_PKG_VERSION"));
     row("harness", &text(&version));
+    for (label, value) in updates.rows() {
+        row(&format!("{label}: "), &value);
+    }
     match endpoint {
         daemon::Endpoint::Local { harness, data } => {
             if let Some(announced) = harness
@@ -997,10 +1038,16 @@ fn doctor(options: &Options) -> Result<(), String> {
         doctor::collect(&|method, params| daemon.call_within(method, params, DOCTOR_CALL_LIMIT));
     report["terminal"] = doctor::terminal(keyboard_enhancement());
     report["configuration"] = serde_json::json!(&options.config_origins);
+    let updates = upgrade::cached_report(
+        install::home().ok().as_deref(),
+        options.chrome.update_channel.unwrap_or_default(),
+    );
+    report["updates"] = serde_json::json!(updates);
     if options.json {
         say(report);
         return Ok(());
     }
+    head.extend(updates.rows());
     if let Some(path) = trace::path() {
         head.push(("trace".to_owned(), path.display().to_string()));
     }
@@ -1056,8 +1103,8 @@ fn check_package(folder: &Path) -> Result<(), String> {
 }
 
 /// `orcli upgrade [<version>]`, each step on its own line.
-fn upgrade(version: Option<&str>) -> Result<(), String> {
-    for line in upgrade::upgrade(&install::home()?, version)?.lines {
+fn upgrade(version: Option<&str>, channel: update::Channel) -> Result<(), String> {
+    for line in upgrade::upgrade(&install::home()?, version, channel)?.lines {
         say(line);
     }
     Ok(())
@@ -1542,6 +1589,10 @@ fn main() -> ExitCode {
         options.mode = defaults.mode;
     }
     options.chrome = defaults.chrome;
+    let channel = options
+        .update_channel
+        .or(options.chrome.update_channel)
+        .unwrap_or_default();
     if debug_asked(&options, std::env::var("ORCLI_DEBUG").ok().as_deref()) {
         start_trace(&options);
     }
@@ -1631,13 +1682,16 @@ fn main() -> ExitCode {
             .and_then(|home| upgrade::install_release(&home))
             .map(say),
         ["upgrade" | "update"] if options.check_update => install::home()
-            .and_then(|home| upgrade::check(&home))
+            .and_then(|home| upgrade::check(&home, channel))
             .map(say),
-        ["upgrade" | "update"] => upgrade(None),
-        ["upgrade" | "update", version] => upgrade(Some(version)),
-        ["harness", "update"] => install::home()
-            .and_then(|home| update::update(&home))
+        ["upgrade" | "update", "harness"] | ["harness", "update"] => install::home()
+            .and_then(|home| update::for_channel(&home, channel))
             .map(say),
+        ["upgrade" | "update"] => upgrade(None, channel),
+        ["upgrade" | "update", version] => {
+            // A pinned CLI can predate channel-aware harness updates.
+            upgrade(Some(version), options.update_channel.unwrap_or_default())
+        }
         ["help"] => {
             say(usage());
             Ok(())

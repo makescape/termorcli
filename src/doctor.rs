@@ -332,7 +332,7 @@ fn runtime_line(runtime: &Value) -> String {
 pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     // Every label padded to the same column, in either language.
     let row = |label: &str, value: String| {
-        let pad = 15usize.saturating_sub(label.chars().count());
+        let pad = 15usize.saturating_sub(label.chars().count()).max(1);
         format!("{label}{}{value}", " ".repeat(pad))
     };
     let indented = |label: &str, value: String| format!("  {}", row(label, value));

@@ -177,7 +177,7 @@ pub fn resolve(
                 ),
             )
         };
-        for key in ["profiles", "notify", "hooks"] {
+        for key in ["profiles", "notify", "hooks", "updates"] {
             if root.contains_key(key) {
                 return Err(project_only(key));
             }
@@ -229,6 +229,11 @@ impl Origins {
                             .insert(format!("keys.{action}"), path.to_owned());
                     }
                 }
+            } else if key == "updates" {
+                if value.get("channel").is_some() {
+                    self.settings
+                        .insert("updates.channel".into(), path.to_owned());
+                }
             } else if key != "profiles" {
                 self.settings.insert(key.clone(), path.to_owned());
             }
@@ -248,7 +253,7 @@ impl Defaults {
         prefer!(self, layer; engine, model, effort, mode, lang);
         prefer!(self.chrome, layer.chrome;
             alerts, notify, hooks, terminal_title, theme, reduced_motion, mouse, queue_during_turn, vim, status_line, timestamps,
-            density, snap_prompt_to_top, update,
+            density, snap_prompt_to_top, update, update_channel,
         );
         self.chrome.keys.extend(layer.chrome.keys);
     }
@@ -427,6 +432,31 @@ fn read_layer(
                     defaults.chrome.keys.insert(action.to_owned(), binding);
                 }
             }
+            "updates" => {
+                for (setting, value) in object(value, path, &key)? {
+                    let field = format!("{key}.{setting}");
+                    match setting.as_str() {
+                        "channel" => {
+                            defaults.chrome.update_channel = Some(
+                                value
+                                    .as_str()
+                                    .and_then(crate::update::Channel::of)
+                                    .ok_or_else(|| {
+                                        invalid(
+                                            path,
+                                            &field,
+                                            tr!(
+                                                "expected stable or latest",
+                                                "stable ou latest attendu"
+                                            ),
+                                        )
+                                    })?,
+                            );
+                        }
+                        _ => return Err(invalid(path, &field, tr!("unknown key", "clé inconnue"))),
+                    }
+                }
+            }
             "update" => {
                 defaults.chrome.update =
                     crate::upgrade::Policy::of(&choice(&crate::upgrade::Policy::NAMES)?);
@@ -593,6 +623,42 @@ mod tests {
         assert!(
             error.contains("update") && error.contains("notify, auto, disable"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn only_a_user_or_profile_can_select_latest_updates() {
+        use crate::update::Channel;
+        let folder = tempfile::tempdir().unwrap();
+        let user = folder.path().join("config.json");
+        let project = folder.path().join("project.json");
+        std::fs::write(
+            &user,
+            r#"{
+            "updates":{"channel":"stable"},
+            "profiles":{"preview":{"updates":{"channel":"latest"}}}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load(&user, None).unwrap().chrome.update_channel,
+            Some(Channel::Stable)
+        );
+        let (settings, origins) = resolve(Some(&user), None, Some("preview")).unwrap();
+        assert_eq!(settings.chrome.update_channel, Some(Channel::Latest));
+        assert_eq!(origins.settings["updates.channel"], user);
+
+        std::fs::write(&project, r#"{"updates":{"channel":"latest"}}"#).unwrap();
+        let refusal = resolve(Some(&user), Some(&project), None).err().unwrap();
+        assert!(refusal.contains("updates"), "{refusal}");
+
+        std::fs::write(&user, r#"{"updates":{"channel":"nightly"}}"#).unwrap();
+        let refusal = load(&user, None).err().unwrap();
+        assert!(
+            refusal.contains("updates.channel")
+                && refusal.contains("stable")
+                && refusal.contains("latest"),
+            "{refusal}"
         );
     }
 

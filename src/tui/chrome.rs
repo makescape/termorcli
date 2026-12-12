@@ -27,6 +27,7 @@ pub struct Settings {
     pub keys: keymap::Overrides,
     /// When orcli looks for updates (`update`: notify, auto, disable).
     pub update: Option<crate::upgrade::Policy>,
+    pub update_channel: Option<crate::update::Channel>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

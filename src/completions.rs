@@ -70,6 +70,7 @@ const WORDS: &[(&str, Kind)] = &[
     ("--yes", Flag),
     ("--confirm", Flag),
     ("--check", Flag),
+    ("--channel", Value),
     ("--debug", Flag),
     ("--url", Value),
     ("--header", Value),
@@ -112,6 +113,7 @@ pub fn script(shell: &str) -> Result<String, String> {
     COMPREPLY=()
     case "$prev" in
         completions) COMPREPLY=( $(compgen -W '{shells}' -- "$cur") ) ;;
+        --channel) COMPREPLY=( $(compgen -W 'stable latest' -- "$cur") ) ;;
         --harness) COMPREPLY=( $(compgen -W 'bash' -- "$cur") ); compopt -o default ;;
         --cd) while IFS= read -r candidate; do COMPREPLY+=("$candidate"); done < <(compgen -d -- "$cur") ;;
         {paths}) compopt -o default ;;
@@ -127,6 +129,7 @@ complete -F _orcli orcli
 _orcli() {{
     case "${{words[CURRENT-1]}}" in
         completions) compadd -- {shells} ;;
+        --channel) compadd -- stable latest ;;
         --harness) compadd -- bash; _files ;;
         --cd) _directories ;;
         {paths}) _files ;;
@@ -154,6 +157,7 @@ fi
                 }
                 let argument = match kind {
                     Flag => "",
+                    Value if *word == "--channel" => " -r -f -a 'stable latest'",
                     Value => " -r -f",
                     Path if *word == "--harness" => " -r -F -a bash",
                     Path if *word == "--cd" => " -r -f -a '(__fish_complete_directories)'",
@@ -190,6 +194,8 @@ fi
         {shells}
     }} elseif ($previous.Extent.Text -eq '--harness') {{
         'bash'
+    }} elseif ($previous.Extent.Text -eq '--channel') {{
+        'stable', 'latest'
     }} else {{
         {candidates}
     }}

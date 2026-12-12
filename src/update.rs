@@ -65,7 +65,7 @@ pub(crate) fn target() -> Result<&'static str, String> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -75,19 +75,29 @@ pub(crate) fn sha256(path: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
+    download(url, to, &["--retry", "2"])
+}
+
+pub(crate) fn fetch_metadata(url: &str, to: &Path) -> Result<(), String> {
+    download(url, to, &["--connect-timeout", "4", "--max-time", "12"])
+}
+
+fn download(url: &str, to: &Path, limits: &[&str]) -> Result<(), String> {
     let status = Command::new("curl")
+        .args(["--disable", "--globoff"])
+        .args(limits)
         .args([
             "-fsSL",
             "--proto",
             "=https,file",
             "--proto-redir",
             "=https",
-            "--retry",
-            "2",
             "-o",
         ])
         .arg(to)
+        .arg("--")
         .arg(url)
+        .stderr(std::process::Stdio::null())
         .status()
         .map_err(|e| trf!("curl not found ({e})", "curl introuvable ({e})"))?;
     match status.success() {
@@ -99,12 +109,120 @@ pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
     }
 }
 
-/// `(major, minor, patch)` of a stable tag `vX.Y.Z`; None for any other tag.
-fn stable(tag: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = tag.strip_prefix('v')?.split('.');
-    let mut next = || parts.next()?.parse::<u64>().ok();
-    let version = (next()?, next()?, next()?);
-    parts.next().is_none().then_some(version)
+/// The release track. A preview is eligible only after opting in to latest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Channel {
+    #[default]
+    Stable,
+    Latest,
+}
+
+impl Channel {
+    pub(crate) const NAMES: [&'static str; 2] = ["stable", "latest"];
+
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        match name {
+            "stable" => Some(Self::Stable),
+            "latest" => Some(Self::Latest),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Latest => "latest",
+        }
+    }
+
+    pub(crate) fn admits(self, tag: &str, prerelease: bool) -> bool {
+        Version::parse(tag).is_some_and(|version| {
+            self == Self::Latest || (!prerelease && version.prerelease.is_none())
+        })
+    }
+}
+
+/// The precedence of a published version, without its optional build metadata.
+#[derive(Eq, PartialEq)]
+pub(crate) struct Version<'a> {
+    core: (u64, u64, u64),
+    prerelease: Option<&'a str>,
+}
+
+impl<'a> Version<'a> {
+    pub(crate) fn parse(text: &'a str) -> Option<Self> {
+        let version = text.strip_prefix('v').unwrap_or(text);
+        let identifiers = |part: &str| {
+            part.split('.').all(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        };
+        let (version, build) = version
+            .split_once('+')
+            .map_or((version, None), |(v, b)| (v, Some(b)));
+        if build.is_some_and(|part| !identifiers(part)) {
+            return None;
+        }
+        let (core, prerelease) = version
+            .split_once('-')
+            .map_or((version, None), |(v, p)| (v, Some(p)));
+        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let leading_zero = |part: &str| part.len() > 1 && part.starts_with('0');
+        if prerelease.is_some_and(|part| {
+            !identifiers(part) || part.split('.').any(|id| numeric(id) && leading_zero(id))
+        }) {
+            return None;
+        }
+        let mut parts = core.split('.').map(|part| {
+            (numeric(part) && !leading_zero(part))
+                .then(|| part.parse::<u64>().ok())
+                .flatten()
+        });
+        let core = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(Self { core, prerelease })
+    }
+}
+
+impl Ord for Version<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.core
+            .cmp(&other.core)
+            .then_with(|| match (self.prerelease, other.prerelease) {
+                (Some(a), Some(b)) => {
+                    let key = |id: &str| {
+                        let numeric = id.bytes().all(|b| b.is_ascii_digit());
+                        (numeric, if numeric { id.len() } else { 0 })
+                    };
+                    for (x, y) in a.split('.').zip(b.split('.')) {
+                        let (numeric_x, len_x) = key(x);
+                        let (numeric_y, len_y) = key(y);
+                        let order = numeric_y
+                            .cmp(&numeric_x)
+                            .then(len_x.cmp(&len_y))
+                            .then(x.cmp(y));
+                        if order != Ordering::Equal {
+                            return order;
+                        }
+                    }
+                    a.split('.').count().cmp(&b.split('.').count())
+                }
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+            })
+    }
+}
+
+impl PartialOrd for Version<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub(crate) fn compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(Version::parse(a)?.cmp(&Version::parse(b)?))
 }
 
 /// What `SHA256SUMS` says of `name`.
@@ -117,8 +235,12 @@ pub(crate) fn listed(sums: &str, name: &str) -> Option<String> {
 
 /// Installs the newest compatible package in `home` and returns what to tell the user.
 pub fn update(home: &Path) -> Result<String, String> {
+    for_channel(home, Channel::Stable)
+}
+
+pub(crate) fn for_channel(home: &Path, channel: Channel) -> Result<String, String> {
     let source = std::env::var("ORCLI_HARNESS_RELEASES").unwrap_or_else(|_| RELEASES.into());
-    update_from(home, &source, target()?)
+    update_from(home, &source, target()?, channel)
 }
 
 /// The newest release of `source` whose package for `target` speaks this orcli's protocol,
@@ -126,21 +248,24 @@ pub fn update(home: &Path) -> Result<String, String> {
 struct Choice {
     tag: String,
     manifest: Manifest,
-    manifest_path: PathBuf,
     archive_url: String,
-    sums_url: String,
+    sums: String,
+    manifest_digest: String,
 }
 
-fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
+fn choose(source: &str, target: &str, work: &Path, channel: Channel) -> Result<Choice, String> {
     let ours = u64::from(orcharness_rpc::PROTOCOL_VERSION);
     let list = work.join("releases.json");
-    fetch(source, &list)?;
+    fetch_metadata(source, &list)?;
     let text = std::fs::read(&list).map_err(|e| e.to_string())?;
     let mut releases: Vec<Release> = serde_json::from_slice(&text)
         .map_err(|e| trf!("{source}: unreadable ({e})", "{source} : illisible ({e})"))?;
-    releases.retain(|release| !release.draft && !release.prerelease);
-    releases.retain(|release| stable(&release.tag_name).is_some());
-    releases.sort_by_key(|release| std::cmp::Reverse(stable(&release.tag_name)));
+    releases.retain(|release| {
+        !release.draft
+            && release.tag_name.starts_with('v')
+            && channel.admits(&release.tag_name, release.prerelease)
+    });
+    releases.sort_by(|a, b| compare(&b.tag_name, &a.tag_name).unwrap_or(std::cmp::Ordering::Equal));
 
     let archive_name = format!("orcharness-kernel-{target}.tar.gz");
     let manifest_name = format!("orcharness-kernel-{target}.json");
@@ -152,7 +277,6 @@ fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
             .map(|asset| asset.browser_download_url.clone())
     };
     let mut newest_protocol = None;
-    let mut chosen = None;
     for release in &releases {
         let (Some(manifest_url), Some(archive_url), Some(sums_url)) = (
             asset(release, &manifest_name),
@@ -162,7 +286,11 @@ fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
             continue;
         };
         let path = work.join(format!("{}.json", release.tag_name));
-        fetch(&manifest_url, &path)?;
+        fetch_metadata(&manifest_url, &path)?;
+        let sums_path = work.join("SHA256SUMS");
+        fetch_metadata(&sums_url, &sums_path)?;
+        let sums = fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;
+        let manifest_digest = checked_digest(&sums, &manifest_name, &path)?;
         let text = std::fs::read(&path).map_err(|e| e.to_string())?;
         let manifest: Manifest = serde_json::from_slice(&text)
             .map_err(|e| trf!("{manifest_url}: {e}", "{manifest_url} : {e}"))?;
@@ -173,63 +301,71 @@ fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
                 "{manifest_name} cible {found}, cible attendue : {target}"
             ));
         }
+        if compare(&manifest.version, &release.tag_name) != Some(std::cmp::Ordering::Equal) {
+            return Err(trf!(
+                "{manifest_name}: the version does not match the release tag",
+                "{manifest_name} : la version ne correspond pas au tag de la release"
+            ));
+        }
         let theirs = install::announced(&manifest.rpc_protocol, &manifest_name);
         newest_protocol.get_or_insert(theirs.clone());
         if theirs == Ok(ours) {
-            chosen = Some((release, manifest, path, archive_url, sums_url));
-            break;
+            return Ok(Choice {
+                tag: release.tag_name.clone(),
+                manifest,
+                archive_url,
+                sums,
+                manifest_digest,
+            });
         }
     }
-    let Some((release, manifest, manifest_path, archive_url, sums_url)) = chosen else {
-        return Err(match newest_protocol {
-            Some(theirs) => install::protocol_refused(
-                &trf!(
-                    "the newest harness package published for {target}",
-                    "le dernier paquet harness publié pour {target}"
-                ),
-                theirs,
+    Err(match newest_protocol {
+        Some(theirs) => install::protocol_refused(
+            &trf!(
+                "the newest harness package published for {target}",
+                "le dernier paquet harness publié pour {target}"
             ),
-            None => trf!(
-                "no harness package is published for {target} in {source}",
-                "aucun paquet harness n’est publié pour {target} dans {source}"
-            ),
-        });
-    };
-    Ok(Choice {
-        tag: release.tag_name.clone(),
-        manifest,
-        manifest_path,
-        archive_url,
-        sums_url,
+            theirs,
+        ),
+        None => trf!(
+            "no harness package is published for {target} in {source}",
+            "aucun paquet harness n’est publié pour {target} dans {source}"
+        ),
     })
 }
 
-/// The build of a newer compatible harness than the active one, read without downloading it.
-pub(crate) fn newer(
-    home: &Path,
+/// The latest compatible published build for the selected channel, without an archive download.
+pub(crate) fn latest(
     source: &str,
     target: &str,
     work: &Path,
-) -> Result<Option<String>, String> {
-    let root = home.join("harness");
-    let build = choose(source, target, work)?.manifest.version;
+    channel: Channel,
+) -> Result<String, String> {
+    let build = choose(source, target, work, channel)?.manifest.version;
     package_name(&build)?;
-    let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
-    let failed = root.join(format!("startup-failed-{build}")).exists();
-    Ok(
-        (current.trim() != build && !older_build(&build, current.trim()) && !failed)
-            .then_some(build),
-    )
+    Ok(build)
 }
 
-fn older_build(candidate: &str, current: &str) -> bool {
-    let version =
-        |build: &str| stable(&format!("v{}", build.split('+').next().unwrap_or_default()));
-    matches!((version(candidate), version(current)), (Some(next), Some(old)) if next < old)
+pub(crate) fn newer(home: &Path, build: &str) -> Option<String> {
+    package_name(build).ok()?;
+    let root = home.join("harness");
+    let current = fs::read_to_string(root.join("current")).unwrap_or_default();
+    let failed = root.join(format!("startup-failed-{build}")).exists();
+    (current.trim() != build && !older_build(build, current.trim()) && !failed)
+        .then(|| build.to_owned())
+}
+
+pub(crate) fn older_build(candidate: &str, current: &str) -> bool {
+    compare(candidate, current) == Some(std::cmp::Ordering::Less)
 }
 
 /// [`update`] from the release list at `source`, for the packages of `target`.
-pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<String, String> {
+pub(crate) fn update_from(
+    home: &Path,
+    source: &str,
+    target: &str,
+    channel: Channel,
+) -> Result<String, String> {
     let root = home.join("harness");
     let _lock = lock(&root)?;
     let work = Staging(root.join(format!(".download.{}", std::process::id())));
@@ -237,10 +373,10 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
     let Choice {
         tag,
         manifest,
-        manifest_path,
         archive_url,
-        sums_url,
-    } = choose(source, target, &work.0)?;
+        sums,
+        manifest_digest,
+    } = choose(source, target, &work.0, channel)?;
     let archive_name = format!("orcharness-kernel-{target}.tar.gz");
     let manifest_name = format!("orcharness-kernel-{target}.json");
     let build = manifest.version.clone();
@@ -253,10 +389,6 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
             "le harness {installed} est plus récent que la release disponible {build}"
         ));
     }
-    let sums_path = work.0.join("SHA256SUMS");
-    fetch(&sums_url, &sums_path)?;
-    let sums = std::fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;
-    let manifest_digest = checked_digest(&sums, &manifest_name, &manifest_path)?;
     if current.trim() == build && matches_package(&root.join(&build), &manifest, &manifest_digest) {
         return Ok(trf!(
             "harness {build} ({}) is already the active one",
@@ -662,7 +794,7 @@ pub(crate) mod tests {
                     ),
                 ],
             );
-            update_from(&home, &source, target).unwrap();
+            update_from(&home, &source, target, Channel::Stable).unwrap();
             assert_eq!(current(&home), "1.0.0+0000001\n");
             let program = install::installed(&home).unwrap().program;
             assert!(program.is_file());
@@ -679,8 +811,10 @@ pub(crate) mod tests {
                     TARGET,
                 )],
             );
-            let error =
-                i18n::with(i18n::Lang::En, || update_from(&home, &source, target)).unwrap_err();
+            let error = i18n::with(i18n::Lang::En, || {
+                update_from(&home, &source, target, Channel::Stable)
+            })
+            .unwrap_err();
             assert!(
                 error.ends_with(&format!("targets {TARGET}, expected {target}")),
                 "{error}"
@@ -741,7 +875,7 @@ pub(crate) mod tests {
                 publish(dir.path(), "v0.3.0", "0.3.0+0000002", ours),
             ],
         );
-        let said = update_from(&home, &source, TARGET).unwrap();
+        let said = update_from(&home, &source, TARGET, Channel::Stable).unwrap();
         assert!(
             said.contains("0.3.1+0000003") && said.contains("0.3.0+0000002"),
             "{said}"
@@ -755,7 +889,10 @@ pub(crate) mod tests {
         assert!(!home.join("harness/0.2.0+0000001").exists());
         assert_eq!(leftovers(&home), Vec::<String>::new());
 
-        let again = i18n::with(i18n::Lang::En, || update_from(&home, &source, TARGET)).unwrap();
+        let again = i18n::with(i18n::Lang::En, || {
+            update_from(&home, &source, TARGET, Channel::Stable)
+        })
+        .unwrap();
         assert!(again.contains("already"), "{again}");
     }
 
@@ -778,7 +915,10 @@ pub(crate) mod tests {
         bytes.push(0);
         std::fs::write(&archive, bytes).unwrap();
         let source = list(dir.path(), &[release]);
-        let error = i18n::with(i18n::Lang::En, || update_from(&home, &source, TARGET)).unwrap_err();
+        let error = i18n::with(i18n::Lang::En, || {
+            update_from(&home, &source, TARGET, Channel::Stable)
+        })
+        .unwrap_err();
         assert!(error.contains("does not match SHA256SUMS"), "{error}");
         assert_eq!(current(&home), "0.3.0+0000002\n");
         assert!(!home.join("harness/0.3.1+0000003").exists());
@@ -794,7 +934,10 @@ pub(crate) mod tests {
             dir.path(),
             &[publish(dir.path(), "v9.0.0", "9.0.0+0000009", ours + 1)],
         );
-        let error = i18n::with(i18n::Lang::En, || update_from(&home, &source, TARGET)).unwrap_err();
+        let error = i18n::with(i18n::Lang::En, || {
+            update_from(&home, &source, TARGET, Channel::Stable)
+        })
+        .unwrap_err();
         assert!(
             error.contains(&format!(
                 "update orcli to a version of protocol {}",
