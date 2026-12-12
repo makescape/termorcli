@@ -288,6 +288,7 @@ bindings! {
     "copy" => Command("copy"), [], "Copy the last answer", "Copier la dernière réponse";
     "export" => Command("export"), [], "Export the session", "Exporter la session";
     "login" => Command("login"), [], "Sign in to a provider", "Se connecter à un fournisseur";
+    "logout" => Command("logout"), [], "Sign out of a provider", "Se déconnecter d’un fournisseur";
     "lang" => Command("lang"), [], "Choose a language", "Choisir la langue";
     "theme" => Command("theme"), [], "Choose a theme", "Choisir le thème";
     "density" => Command("density"), [], "Choose how many steps show", "Choisir la densité des étapes";

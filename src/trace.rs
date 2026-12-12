@@ -134,6 +134,18 @@ pub fn mask(line: &mut Value) {
     }) {
         result["content"] = json!(MASKED);
     }
+    // Login replies carry no method, including a late reply after the caller timed out.
+    // The browser URL may be wrapped in an OSC 8 link. The device URL and code travel together.
+    if let Some(result) = line.get_mut("result") {
+        if result
+            .as_str()
+            .is_some_and(|text| text.contains("https://"))
+        {
+            *result = json!(MASKED);
+        } else if result["url"].is_string() && result["code"].is_string() {
+            result["url"] = json!(MASKED);
+        }
+    }
     // An MCP OAuth sign-in (`harness_mcp_login` and the calls that follow it), told by its
     // shape since an answer does not name its call: its authorization address carries the
     // `state` and the PKCE challenge.
@@ -367,6 +379,18 @@ mod tests {
             instance["result"],
             json!({ "id": "fixture", "baseUrl": "***" })
         );
+    }
+
+    #[test]
+    fn browser_and_device_authorization_links_never_reach_the_trace() {
+        for mut answer in [
+            json!({"id":7,"result":"https://auth.openai.com/oauth/authorize?state=synthetic-state"}),
+            json!({"id":8,"result":"\u{1b}]8;;https://claude.ai/oauth/authorize?code=synthetic-code\u{7}link"}),
+            json!({"id":9,"result":{"url":"https://example.test/device?prompt=synthetic-state","code":"synthetic-code"}}),
+        ] {
+            mask(&mut answer);
+            assert!(!answer.to_string().contains("synthetic-"));
+        }
     }
 
     #[test]

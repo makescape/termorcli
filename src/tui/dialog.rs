@@ -34,6 +34,8 @@ pub enum PickerKind {
     Copy,
     /// The provider to sign in to (`/login`).
     Login,
+    CodexLogin,
+    Logout,
     OpenRouterModels,
     Endpoints,
     EndpointModels,
@@ -136,6 +138,7 @@ pub struct Picker {
     pub openrouter: Option<OpenRouterConnect>,
     /// A catalog read for one custom endpoint before changing the current destination.
     pub endpoint_models: Option<EndpointModels>,
+    pub logout: super::logout::Accounts,
     /// OpenRouter engine model IDs in the provider's ranking order.
     pub frontier: Vec<String>,
     /// Command to return to when this picker was opened from the palette.
@@ -157,6 +160,7 @@ impl Picker {
             empty: None,
             openrouter: None,
             endpoint_models: None,
+            logout: Default::default(),
             frontier: Vec::new(),
             back: None,
             inline: false,
@@ -326,6 +330,7 @@ pub enum Dialog {
 }
 
 pub enum Confirmation {
+    Logout(super::logout::Target),
     RevokeRule {
         project: String,
         rule: String,
@@ -412,7 +417,7 @@ pub struct SignIn {
     pub error: Option<String>,
     /// A key is being saved: Enter waits for the answer.
     pub saving: bool,
-    /// A sign-in by device code (ChatGPT on Linux): the page to open on any device and
+    /// A sign-in by device code: the page to open on any device and
     /// the code to type there, while the harness gives them (`harness_login_device_code`).
     pub device: Option<DeviceCode>,
     /// A device code was shown, then went: ChatGPT accepted it, the sign-in ends.
@@ -422,7 +427,7 @@ pub struct SignIn {
     pub attempt: u32,
     /// The sign-in ended (`harness_login` answered): nothing more is asked for it.
     pub ended: bool,
-    /// ChatGPT signs in by device code here (Linux) as far as is known: until its code
+    /// ChatGPT signs in by device code here as far as is known: until its code
     /// comes, the box says it waits, not that a page opens in the browser.
     pub device_expected: bool,
 }
@@ -463,6 +468,7 @@ impl SignIn {
     pub fn accepts_input(&self) -> bool {
         !self.saving
             && !self.ended
+            && self.provider().is_none_or(|provider| provider == "claude")
             && !matches!(
                 &self.kind,
                 SignInKind::Endpoint(EndpointForm {
@@ -590,6 +596,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Sign in to a provider", "Se connecter à un fournisseur"),
             "/login",
         ),
+        (
+            "logout",
+            tr!("Sign out of a provider", "Se déconnecter d’un fournisseur"),
+            "/logout",
+        ),
         ("lang", "Language / Langue", "/lang"),
         ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
@@ -674,6 +685,10 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
+    (
+        "logout",
+        &["logout", "deconnexion", "déconnexion", "signout"],
+    ),
     ("model", &["model", "modele", "modèle"]),
     ("effort", &["effort"]),
     ("speed", &["speed", "vitesse"]),
@@ -891,6 +906,9 @@ mod tests {
         assert_eq!(command_of("/langue"), Some("lang"));
         assert_eq!(command_of("/connexion"), Some("login"));
         assert_eq!(command_of("/login"), Some("login"));
+        assert_eq!(command_of("/logout"), Some("logout"));
+        assert_eq!(command_of("/deconnexion"), Some("logout"));
+        assert_eq!(command_of("/déconnexion"), Some("logout"));
     }
 
     #[test]
@@ -988,9 +1006,9 @@ mod tests {
             [
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
                 "model", "effort", "speed", "plan", "skills", "agents", "workers", "init",
-                "review", "apply", "details", "sidebar", "find", "copy", "export", "login", "lang",
-                "theme", "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps",
-                "editor", "help", "quit"
+                "review", "apply", "details", "sidebar", "find", "copy", "export", "login",
+                "logout", "lang", "theme", "density", "doctor", "status", "update", "mcp", "mcps",
+                "rules", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

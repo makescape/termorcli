@@ -291,6 +291,9 @@ pub enum Call {
     LoginCode(u32),
     /// The sign-in of an agent's providers, in a terminal (OpenCode).
     LoginTerminal,
+    LogoutInstances(u32),
+    LogoutAccount(u32, String, String),
+    Logout,
     /// An API key kept as a new provider instance, from the box of that attempt.
     KeyAdd(u32),
     /// The models of the engine, as the `models_asked`-th request asked them: an older
@@ -722,8 +725,8 @@ pub struct App {
     models_answered: bool,
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
-    /// The credential chosen for new OpenRouter tasks in this process.
-    openrouter_instance: Option<String>,
+    /// The most recently chosen key per driver, for new tasks in this process.
+    preferred_keys: HashMap<String, String>,
     /// Chosen explicitly so another endpoint of the same driver never gets the prompt.
     custom_instance: Option<String>,
     pub models: Vec<Value>,
@@ -796,6 +799,7 @@ pub struct App {
     device_code_unknown: bool,
     /// Sign-in boxes opened so far: each one's number (`SignIn::attempt`).
     sign_ins: u32,
+    signing_out: bool,
     /// A device code request is out, whichever box sent it: no other goes before it
     /// answers.
     device_asked: bool,
@@ -1134,7 +1138,7 @@ impl App {
             models_answered: false,
             models_error: None,
             instances: Vec::new(),
-            openrouter_instance: None,
+            preferred_keys: HashMap::new(),
             custom_instance: None,
             models: Vec::new(),
             model_order,
@@ -1171,6 +1175,7 @@ impl App {
             opened: None,
             device_code_unknown: false,
             sign_ins: 0,
+            signing_out: false,
             device_asked: false,
             mcps: Mcps::default(),
             copy_screen: false,
@@ -1977,7 +1982,13 @@ impl App {
         };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let mut result = daemon.call(method, params);
+            // Both official sign-in helpers allow ten minutes, with account checks
+            // before and after. Keep the same request alive until its final status.
+            let mut result = if matches!(call, Call::Login(_)) {
+                daemon.call_within(method, params, Duration::from_secs(12 * 60))
+            } else {
+                daemon.call(method, params)
+            };
             if let (Call::OpenRouterCatalog(_), Ok(Value::Object(preview))) = (&call, &mut result) {
                 if preview
                     .get("models")
@@ -2217,10 +2228,12 @@ impl App {
     /// The instance holding an API key for `engine`, ready to run: what its sessions and
     /// its models go through. Only an engine billed to the API (`api`) has one.
     fn key_instance(&self, engine: &str) -> Option<&str> {
+        let preferred = self.preferred_keys.get(engine).map(String::as_str);
         self.instances
             .iter()
-            .find(|instance| Self::ready_key(instance, engine))
-            .and_then(|instance| instance["id"].as_str())
+            .filter(|instance| Self::ready_key(instance, engine))
+            .filter_map(|instance| instance["id"].as_str())
+            .min_by_key(|id| Some(*id) != preferred)
     }
 
     fn ready_key(instance: &Value, engine: &str) -> bool {
@@ -2251,9 +2264,6 @@ impl App {
         if described["api"] == true {
             if engine == OPENAI_COMPATIBLE {
                 return self.custom_instance.clone();
-            }
-            if engine == OPENROUTER && self.openrouter_instance.is_some() {
-                return self.openrouter_instance.clone();
             }
             return self.key_instance(engine).map(str::to_owned);
         }
@@ -3184,6 +3194,9 @@ impl App {
 
     /// The providers to sign in to: every engine, with its state.
     fn open_login(&mut self) {
+        if self.signing_out {
+            return self.flash(tr!("Signing out…", "Déconnexion en cours…"));
+        }
         let choices = self
             .engines
             .iter()
@@ -3205,6 +3218,141 @@ impl App {
             "le harness n’a annoncé aucun moteur"
         ));
         self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn open_logout(&mut self) {
+        if self.busy || self.halting || self.starting || self.signing_out {
+            return self.flash(busy());
+        }
+        if self.bash_harness {
+            return self.flash(tr!(
+                "Sign out in the original CLI.",
+                "Déconnecte-toi dans le CLI d’origine."
+            ));
+        }
+        self.sign_ins += 1;
+        let mut picker = Picker::new(
+            PickerKind::Logout,
+            tr!("Sign out", "Se déconnecter"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("Checking accounts…", "Vérification des comptes…"));
+        picker.logout.pending = 1;
+        self.dialog = Some(Dialog::Picker(picker));
+        self.call(
+            Call::LogoutInstances(self.sign_ins),
+            "harness_provider_instances",
+            Value::Null,
+        );
+    }
+
+    fn logout_picker(&mut self, attempt: u32) -> Option<&mut Picker> {
+        match &mut self.dialog {
+            Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. })
+                if picker.kind == PickerKind::Logout && attempt == self.sign_ins =>
+            {
+                Some(picker)
+            }
+            _ => None,
+        }
+    }
+
+    fn logout_instances(&mut self, attempt: u32, result: Result<Value, String>) {
+        if self.logout_picker(attempt).is_none() {
+            return;
+        }
+        let instances = match result {
+            Ok(instances) => instances,
+            Err(error) => {
+                self.dialog = None;
+                return self.logout_error(error);
+            }
+        };
+        let mut reads = Vec::new();
+        for descriptor in &self.engines {
+            let (Some(engine), Some(provider)) =
+                (descriptor["id"].as_str(), descriptor["provider"].as_str())
+            else {
+                continue;
+            };
+            if descriptor["api"] == true
+                || (descriptor["accounts"] != true && descriptor["terminalLogin"] != true)
+            {
+                continue;
+            }
+            let default = json!({"provider":provider});
+            reads.push((engine.to_owned(), provider.to_owned(), default));
+            for item in instances.as_array().into_iter().flatten().filter(|item| {
+                item["driver"] == engine
+                    && item["auth"] == "subscription"
+                    && item["default"] == false
+                    && item["borrowed"] == false
+                    && item["legacyAccount"]
+                        .as_str()
+                        .is_some_and(|id| id != "default" && id != "cli")
+            }) {
+                reads.push((
+                    engine.to_owned(),
+                    provider.to_owned(),
+                    json!({"provider":provider,"account":item["legacyAccount"]}),
+                ));
+            }
+        }
+        if let Some(picker) = self.logout_picker(attempt) {
+            picker.logout.borrowed = instances
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|item| item["borrowed"] == true);
+            picker.logout.pending += reads.len();
+            picker.logout_keys(&instances);
+            picker.logout_read();
+        }
+        for (engine, provider, params) in reads {
+            self.call(
+                Call::LogoutAccount(attempt, engine, provider),
+                "harness_account",
+                params,
+            );
+        }
+    }
+
+    fn confirm_logout(&mut self) {
+        let Some(picker) = self.logout_picker(self.sign_ins) else {
+            return;
+        };
+        let Some(choice) = picker.chosen() else {
+            return;
+        };
+        let Some(target) = picker.logout.target(&choice.id) else {
+            return;
+        };
+        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+            self.dialog = Some(Dialog::Confirm {
+                title: if target.method == "harness_provider_instance_remove" {
+                    tr!(
+                        "Remove this saved connection and its key?",
+                        "Supprimer cette connexion et sa clé ?"
+                    )
+                } else {
+                    tr!("Sign out of this account?", "Se déconnecter de ce compte ?")
+                },
+                message: format!("{} · {}", choice.label, choice.hint),
+                picker,
+                action: Confirmation::Logout(target),
+            });
+        }
+    }
+
+    fn logout_error(&mut self, error: String) {
+        if catalog::unknown_method(&error) {
+            self.flash(tr!(
+                "This harness does not support sign-out. Update it first.",
+                "Ce harness ne prend pas en charge la déconnexion. Mets-le à jour."
+            ));
+        } else {
+            self.flash(error);
+        }
     }
 
     fn open_openrouter(&mut self) {
@@ -3465,7 +3613,8 @@ impl App {
             );
         }
         self.dialog = None;
-        self.openrouter_instance = Some(instance.clone());
+        self.preferred_keys
+            .insert(OPENROUTER.into(), instance.clone());
         if changed {
             self.set_engine(OPENROUTER.to_owned());
         }
@@ -3744,6 +3893,54 @@ impl App {
             self.sign_ins += 1;
             sign_in.attempt = self.sign_ins;
             self.dialog = Some(Dialog::SignIn(sign_in));
+        } else if id == "codex"
+            && engine["accounts"] == true
+            && engine["loginMethods"].is_array()
+            && (self.signed_in(id) != Some(true) || self.via_cli(id))
+        {
+            let mut choices = Vec::new();
+            if self.via_cli(id) {
+                choices.push(Choice::new(
+                    "cli",
+                    tr!(
+                        "Keep using the Codex CLI",
+                        "Garder la connexion du CLI Codex"
+                    ),
+                    crate::doctor::via_cli(id),
+                ));
+            }
+            for method in engine["loginMethods"].as_array().into_iter().flatten() {
+                match method.as_str() {
+                    Some("browser") => choices.push(Choice::new(
+                        "browser",
+                        tr!("This computer", "Cet ordinateur"),
+                        tr!(
+                            "Open ChatGPT in the browser",
+                            "Ouvrir ChatGPT dans le navigateur"
+                        ),
+                    )),
+                    Some("device") => choices.push(Choice::new(
+                        "device",
+                        tr!("Another device", "Un autre appareil"),
+                        tr!(
+                            "Show a one-time code and a link",
+                            "Afficher un code à usage unique et un lien"
+                        ),
+                    )),
+                    _ => {}
+                }
+            }
+            let mut picker = Picker::new(
+                PickerKind::CodexLogin,
+                tr!("Sign in to Codex", "Connexion à Codex"),
+                choices,
+            );
+            picker.empty = Some(tr!(
+                "No supported sign-in method",
+                "Aucune méthode de connexion compatible"
+            ));
+            self.dialog = Some(Dialog::Picker(picker));
+            self.flash = None;
         } else if engine["accounts"] == true && self.via_cli(id) {
             // Its CLI's login runs its sessions: nothing to sign in to here.
             let via = crate::doctor::via_cli(id);
@@ -3754,21 +3951,7 @@ impl App {
         } else if let (true, Some(provider)) =
             (engine["accounts"] == true, engine["provider"].as_str())
         {
-            let kind = SignInKind::Browser {
-                provider: provider.to_owned(),
-            };
-            // The sign-in box takes the place of « checking its sign-in ».
-            self.flash = None;
-            let mut sign_in = SignIn::new(id, &name, kind);
-            self.sign_ins += 1;
-            sign_in.attempt = self.sign_ins;
-            // On Linux the harness signs ChatGPT in by device code, unless it is one that
-            // does not know the method.
-            sign_in.device_expected =
-                provider == "chatgpt" && cfg!(target_os = "linux") && !self.device_code_unknown;
-            let call = Call::Login(self.sign_ins);
-            self.dialog = Some(Dialog::SignIn(sign_in));
-            self.call(call, "harness_login", json!({ "provider": provider }));
+            self.start_oauth(id, &name, provider, None);
         } else if (engine["native"] == true || engine["terminalLogin"] == true)
             && engine["enabled"] != false
         {
@@ -3792,6 +3975,26 @@ impl App {
         }
     }
 
+    fn start_oauth(&mut self, engine: &str, name: &str, provider: &str, method: Option<&str>) {
+        self.flash = None;
+        let kind = SignInKind::Browser {
+            provider: provider.to_owned(),
+        };
+        let mut sign_in = SignIn::new(engine, name, kind);
+        self.sign_ins += 1;
+        sign_in.attempt = self.sign_ins;
+        sign_in.device_expected = method.map_or_else(
+            || provider == "chatgpt" && cfg!(target_os = "linux") && !self.device_code_unknown,
+            |method| method == "device",
+        );
+        let mut params = json!({ "provider": provider });
+        if let Some(method) = method {
+            params["loginMethod"] = json!(method);
+        }
+        self.dialog = Some(Dialog::SignIn(sign_in));
+        self.call(Call::Login(self.sign_ins), "harness_login", params);
+    }
+
     /// The keys of a sign-in: a code or a key typed, Enter to send it, ctrl+y to copy its
     /// page, Esc to leave (a sign-in in the browser stops with it).
     fn sign_in_key(&mut self, key: KeyEvent) {
@@ -3802,7 +4005,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 let mcp = sign_in.kind == SignInKind::Mcp;
-                if let Some(provider) = sign_in.provider() {
+                if let Some(provider) = sign_in.provider().filter(|_| !sign_in.ended) {
                     let params = json!({ "provider": provider });
                     self.call(Call::LoginCancel, "harness_login_cancel", params);
                 }
@@ -3815,7 +4018,7 @@ impl App {
             }
             // The code of a sign-in by device code is what is typed elsewhere: it is what
             // ctrl+y copies then; otherwise the page.
-            KeyCode::Char('y') if ctrl => {
+            KeyCode::Char('y') if ctrl && !sign_in.ended => {
                 let copy = match &sign_in.device {
                     Some(device) => Some(device.code.clone()),
                     // The page is not shown while a device code is awaited: nothing to copy.
@@ -4017,19 +4220,30 @@ impl App {
                 }
             }
             // Left with Esc: nothing more to say.
-            (Call::Login(_), Ok(end)) if end == "cancelled" => {}
+            (Call::Login(_), Ok(end)) if end == "cancelled" => {
+                if sign_in.is_some() {
+                    self.dialog = None;
+                }
+            }
             // The end of a sign-in, or a key saved: its own box closes; for a box closed
             // since, or another one open now, the footer alone says it.
-            (Call::Login(_) | Call::KeyAdd(_), Ok(_)) => {
+            (Call::Login(_) | Call::KeyAdd(_), Ok(saved)) => {
+                if let (Call::KeyAdd(_), Some(open), Some(id)) = (
+                    &call,
+                    sign_in.as_ref(),
+                    saved["id"].as_str().filter(|id| !id.is_empty()),
+                ) {
+                    self.preferred_keys
+                        .insert(open.engine.clone(), id.to_owned());
+                }
                 let name = sign_in.map(|sign_in| sign_in.name.clone());
                 if name.is_some() {
                     self.dialog = None;
                 }
                 self.flash(match (&call, name) {
-                    (Call::KeyAdd(_), Some(name)) => trf!(
-                        "{name}: key saved, its sessions use it",
-                        "{name} : clé enregistrée, ses sessions l’utilisent"
-                    ),
+                    (Call::KeyAdd(_), Some(name)) => {
+                        trf!("{name}: key saved", "{name} : clé enregistrée")
+                    }
                     (Call::KeyAdd(_), None) => tr!("key saved", "clé enregistrée").to_owned(),
                     (_, Some(name)) => trf!("signed in to {name}", "connecté à {name}"),
                     _ => tr!("signed in", "connecté").to_owned(),
@@ -4048,11 +4262,16 @@ impl App {
                     if matches!(call, Call::Login(_)) {
                         sign_in.ended = true;
                         sign_in.device = None;
+                        sign_in.url = None;
+                        sign_in.input.clear();
                     }
                     sign_in.error = Some(error);
                 }
                 None => self.flash(error),
             },
+            (Call::LoginCode(_), Ok(_)) if sign_in.is_none() => {
+                self.flash(tr!("code sent", "code transmis"));
+            }
             (Call::LoginCode(_), Err(error)) => match sign_in {
                 Some(sign_in) => sign_in.error = Some(error),
                 None => self.flash(error),
@@ -5886,6 +6105,24 @@ impl App {
                 }
                 self.refresh_session_list();
             }
+            (Call::LogoutInstances(attempt), result) => self.logout_instances(attempt, result),
+            (Call::LogoutAccount(attempt, engine, provider), result) => {
+                if let Some(picker) = self.logout_picker(attempt) {
+                    match result {
+                        Ok(account) => picker.logout_account(&engine, &provider, &account),
+                        Err(_) => picker.logout.failed = true,
+                    }
+                    picker.logout_read();
+                }
+            }
+            (Call::Logout, result) => {
+                self.signing_out = false;
+                self.load_accounts();
+                match result {
+                    Ok(_) => self.flash(tr!("Signed out", "Déconnexion effectuée")),
+                    Err(error) => self.logout_error(error),
+                }
+            }
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 (self.engines_listed, self.engines_error) = (true, None);
@@ -6014,6 +6251,12 @@ impl App {
                 }
                 let ids: Vec<String> = self.logins.keys().cloned().collect();
                 for id in ids {
+                    if self.listing == Some(Ok(())) {
+                        let ready = self.ready_cli(&id);
+                        if let Some(login) = self.logins.get_mut(&id) {
+                            login.cli.retain(|instance, _| ready.contains(instance));
+                        }
+                    }
                     self.read_cli_accounts(&id);
                 }
                 self.settle_engine();
@@ -8747,6 +8990,9 @@ impl App {
         mode: Option<&str>,
         blocks: &[String],
     ) -> Result<(), String> {
+        if self.signing_out {
+            return Err(tr!("Signing out…", "Déconnexion en cours…").to_owned());
+        }
         if self.starting {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -8768,6 +9014,10 @@ impl App {
             .to_owned());
         }
         let Some(engine) = self.settings.engine.clone() else {
+            if self.engines_error.take().is_some() {
+                self.engines_listed = false;
+                self.call(Call::Engines, "harness_engines", Value::Null);
+            }
             if self.bash_harness && self.engines_listed {
                 return Err(tr!(
                     "No Bash engine is available. Check /doctor.",
@@ -9773,6 +10023,16 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
         if action == Some(KeyAction::Submit) {
             match pending {
+                Confirmation::Logout(target) => {
+                    self.dialog = None;
+                    if self.busy || self.halting || self.starting || self.signing_out {
+                        return self.flash(busy());
+                    }
+                    self.signing_out = true;
+                    self.drop_prepared();
+                    self.call(Call::Logout, target.method, target.params);
+                    self.flash(tr!("Signing out…", "Déconnexion en cours…"));
+                }
                 Confirmation::RevokeRule { project, rule } => self.call(
                     Call::RuleRevoked(self.rules_read, rule.clone()),
                     "harness_project_rule_revoke",
@@ -11348,6 +11608,7 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
             }
             "login" => self.open_login(),
+            "logout" => self.open_logout(),
             "doctor" => self.open_doctor(),
             "update" => self.start_update(),
             "status" => self.open_status(),
@@ -11544,6 +11805,9 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                if picker.kind == PickerKind::Logout {
+                    return self.confirm_logout();
+                }
                 if picker.kind == PickerKind::Rules {
                     return self.confirm_revoke_rule();
                 }
@@ -11635,7 +11899,7 @@ impl App {
             }
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
-            PickerKind::Agents | PickerKind::Rules => {}
+            PickerKind::Agents | PickerKind::Rules | PickerKind::Logout => {}
             PickerKind::Workers => self.pick_worker(choice.id),
             PickerKind::Review => match choice.id.as_str() {
                 "working" => {
@@ -11664,6 +11928,12 @@ impl App {
                 self.login_after_check = None;
                 self.choose_login(&choice.id);
             }
+            PickerKind::CodexLogin => match choice.id.as_str() {
+                "browser" | "device" => {
+                    self.start_oauth("codex", "Codex", "chatgpt", Some(&choice.id))
+                }
+                _ => self.flash(crate::doctor::via_cli("codex")),
+            },
             PickerKind::OpenRouterModels => self.pick_openrouter_model(choice),
             PickerKind::EndpointModels => {}
             PickerKind::Endpoints => {
@@ -13996,6 +14266,168 @@ mod tests {
     }
 
     #[test]
+    fn logout_confirms_the_exact_managed_account_then_refreshes() {
+        let mut app = claude_app();
+        app.command("logout");
+        let attempt = app.sign_ins;
+        app.update(Msg::Reply(
+            Call::LogoutInstances(attempt),
+            Ok(cli_listing()),
+        ));
+        app.update(Msg::Reply(
+            Call::LogoutAccount(attempt, "codex".into(), "chatgpt".into()),
+            Ok(json!({"connected":true,"borrowed":true})),
+        ));
+        app.update(Msg::Reply(
+            Call::LogoutAccount(attempt, "claude".into(), "claude".into()),
+            Ok(json!({"connected":true,"borrowed":false,"account":"default"})),
+        ));
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no accounts")
+        };
+        assert_eq!(picker.choices.len(), 1);
+        assert_eq!(picker.choices[0].label, "claude");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { .. })));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_logout").is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_logout"),
+            [json!({"provider":"claude","account":"default"})]
+        );
+        let checks = calls_of(&app, "harness_account").len();
+        app.update(Msg::Reply(Call::Logout, Ok(Value::Null)));
+        assert!(calls_of(&app, "harness_account").len() > checks);
+        account(&mut app, 2, Ok(json!({"connected":false})));
+        listing(&mut app, Ok(json!([])));
+        assert!(app.engine_hint(&app.engines[2]).contains("non connecté"));
+    }
+
+    #[test]
+    fn logout_cannot_race_a_turn_and_rejects_late_listings() {
+        let mut app = claude_app();
+        app.busy = true;
+        app.command("logout");
+        assert!(app.dialog.is_none());
+        app.busy = false;
+        app.command("logout");
+        let attempt = app.sign_ins;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.command("logout");
+        app.update(Msg::Reply(
+            Call::LogoutInstances(attempt),
+            Ok(json!([openrouter_key("stale")])),
+        ));
+        let current = app.sign_ins;
+        app.update(Msg::Reply(
+            Call::LogoutInstances(current),
+            Ok(json!([openrouter_key("current")])),
+        ));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.busy = true;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_provider_instance_remove").is_empty());
+        app.busy = false;
+        app.command("logout");
+        app.update(Msg::Reply(
+            Call::LogoutInstances(app.sign_ins),
+            Ok(json!([openrouter_key("current")])),
+        ));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_provider_instance_remove"),
+            [json!({"instance":"current"})]
+        );
+        app.update(Msg::Reply(
+            Call::Logout,
+            Err("unknown method: harness_provider_instance_remove".into()),
+        ));
+        assert!(app.flash_text().unwrap().contains("Mets-le à jour"));
+    }
+
+    #[test]
+    fn logout_selects_one_agent_connection_without_a_secret() {
+        let mut app = app();
+        app.engines[0]["terminalLogin"] = json!(true);
+        app.engines[0]["provider"] = json!("opencode");
+        app.command("logout");
+        let attempt = app.sign_ins;
+        app.update(Msg::Reply(Call::LogoutInstances(attempt), Ok(json!([]))));
+        app.update(Msg::Reply(
+            Call::LogoutAccount(attempt, "opencode".into(), "opencode".into()),
+            Ok(
+                json!({"connected":true,"connections":[{"id":"openai","connections":[
+                {"id":"first"},{"id":"second","label":"work"}]}]}),
+            ),
+        ));
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_engine_sign_out"),
+            [json!({
+            "engine":"opencode","provider":"openai","credential":"second"})]
+        );
+    }
+
+    #[test]
+    fn codex_login_uses_only_advertised_methods_and_keeps_a_cli_login() {
+        for (method, borrowed) in [
+            ("browser", false),
+            ("device", false),
+            ("cli", true),
+            ("device", true),
+        ] {
+            let mut app = claude_app();
+            app.engines[1]["loginMethods"] = json!(["browser", "device"]);
+            app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+            account(
+                &mut app,
+                1,
+                Ok(json!({"connected":borrowed,"borrowed":borrowed})),
+            );
+            listing(&mut app, Ok(json!([])));
+            let Some(Dialog::Picker(picker)) = &mut app.dialog else {
+                panic!("no method picker")
+            };
+            assert_eq!(picker.kind, PickerKind::CodexLogin);
+            assert_eq!(
+                picker.choices[0].id,
+                if borrowed { "cli" } else { "browser" }
+            );
+            assert_eq!(picker.choices.len(), if borrowed { 3 } else { 2 });
+            picker.selected = picker
+                .choices
+                .iter()
+                .position(|row| row.id == method)
+                .unwrap();
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let calls = calls_of(&app, "harness_login");
+            if method == "cli" {
+                assert!(calls.is_empty());
+                continue;
+            }
+            assert_eq!(calls, [json!({"provider":"chatgpt","loginMethod":method})]);
+            assert_eq!(sign_in(&app).device_expected, method == "device");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(calls_of(&app, "harness_login_cancel").len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_codex_login_never_forwards_text_to_a_hidden_input() {
+        let mut app = chatgpt_sign_in();
+        device_reply(&mut app, Ok(device()));
+        app.update(Msg::Term(Event::Paste("synthetic-value".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_login_code").is_empty());
+        assert!(sign_in(&app).input.is_empty());
+    }
+
+    #[test]
     fn a_device_code_sign_in_shows_its_code_and_ctrl_y_copies_it() {
         let mut app = chatgpt_sign_in();
         tick(&mut app, 4);
@@ -14254,6 +14686,97 @@ mod tests {
         listing(&mut app, Ok(json!([])));
         assert_eq!(calls_of(&app, "harness_models").len(), asked);
         assert_eq!(json!(app.models), model);
+    }
+
+    #[test]
+    fn login_regression_retries_a_failed_engine_read_once_per_failure() {
+        let mut app = app();
+        let engines = std::mem::take(&mut app.engines);
+        app.engines_listed = false;
+        app.settings.engine = None;
+        app.update(Msg::Reply(Call::Engines, Err("offline".into())));
+        let before = calls_of(&app, "harness_engines").len();
+        send_text(&mut app, "hello");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_engines").len(), before + 1);
+        app.update(Msg::Reply(Call::Engines, Ok(json!(engines))));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_start")[0]["consigne"], "hello");
+    }
+
+    #[test]
+    fn login_regression_rechecks_a_cli_that_disappeared() {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        let stale = Call::CliAccount(
+            "claude".into(),
+            "claude-cli".into(),
+            app.listing_generation,
+            app.logins["claude"].generation,
+        );
+        app.read_keys();
+        listing(&mut app, Ok(json!([])));
+        app.update(Msg::Reply(stale, Err("absent".into())));
+        app.read_keys();
+        listing(&mut app, Ok(cli_listing()));
+        assert_eq!(cli_reads(&app), 2);
+        cli_account(&mut app, 1, Ok(json!({ "connected": true })));
+        send_text(&mut app, "hello");
+        assert_eq!(calls_of(&app, "harness_start")[0]["instance"], "claude-cli");
+    }
+
+    #[test]
+    fn login_regression_a_late_code_acknowledgement_is_visible() {
+        let mut app = app();
+        claude_sign_in(&mut app);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Term(Event::Paste("abc#def".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::LoginCode(attempt), Ok(Value::Null)));
+        assert_eq!(app.flash_text(), Some("code transmis"));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn login_regression_failed_browser_login_has_no_copyable_link() {
+        let mut app = app();
+        claude_sign_in(&mut app);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(
+            Call::LoginUrl(attempt),
+            Ok(json!("https://claude.ai/login")),
+        ));
+        app.update(Msg::Reply(Call::Login(attempt), Err("expired".into())));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(app.copy.borrow().is_none());
+        assert!(sign_in(&app).url.is_none());
+    }
+
+    #[test]
+    fn login_regression_new_key_is_used_for_models_and_new_sessions() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        app.settings.engine = Some(OPENROUTER.into());
+        listing(&mut app, Ok(json!([openrouter_key("old")])));
+        app.pick(PickerKind::Login, Choice::new(OPENROUTER, "OpenRouter", ""));
+        let attempt = sign_in(&app).attempt;
+        type_text(&mut app, "synthetic");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::KeyAdd(attempt), Ok(json!({"id":"new"}))));
+        listing(
+            &mut app,
+            Ok(json!([openrouter_key("old"), openrouter_key("new")])),
+        );
+        assert_eq!(
+            calls_of(&app, "harness_models").last().unwrap()["instance"],
+            "new"
+        );
+        send_text(&mut app, "hello");
+        assert_eq!(calls_of(&app, "harness_start")[0]["instance"], "new");
+        listing(&mut app, Ok(json!([openrouter_key("old")])));
+        assert_eq!(app.key_instance(OPENROUTER), Some("old"));
     }
 
     #[test]

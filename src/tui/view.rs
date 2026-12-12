@@ -4008,13 +4008,22 @@ fn sign_in_box(
         .chain(retry)
         .collect::<Vec<_>>()
         .join(" · ");
-    lines.extend(say(&hint, FAINT));
+    let hints = say(&hint, FAINT);
     let title = if matches!(sign_in.kind, SignInKind::Endpoint(_)) {
         tr!("OpenAI-compatible endpoint", "Endpoint compatible OpenAI").to_owned()
     } else {
         trf!("Sign in to {}", "Connexion à {}", sign_in.name)
     };
-    let inner = overlay(frame, area, 70, lines.len() as u16 + 2, &title);
+    let height = (lines.len() + hints.len() + 2).min(u16::MAX as usize) as u16;
+    let inner = overlay(frame, area, 70, height, &title);
+    if sign_in.ended && lines.len() + hints.len() > usize::from(inner.height) {
+        let available = usize::from(inner.height).saturating_sub(hints.len());
+        lines.truncate(available);
+        if let Some(last) = lines.last_mut() {
+            *last = Line::styled("…", theme::on_canvas(RED));
+        }
+    }
+    lines.extend(hints);
     frame.render_widget(Paragraph::new(lines), inner);
     // The link is one link over every row it takes: the terminal, which sees rows, would
     // open only the piece under the mouse. Nothing behind the box is a link meanwhile.

@@ -262,11 +262,16 @@ in the composer. The new engine starts its own provider conversation for that sa
 The interface speaks English by default; `--lang fr` (or `ORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Menus name slash commands the same in both languages (`/new`, `/status`); only their
 descriptions are translated, and a French name typed whole (`/nouveau`, `/reprendre`…) still runs its command. What the harness says is shown as it wrote it.
-`/login` (`/connexion`) signs an engine in: in the browser for an account, with a key for an API
-provider, and in a terminal the harness opens for an agent that signs in there (OpenCode). On
-Linux, ChatGPT signs in by device code: the box shows the page to open on any device and the code
-to type there (`ctrl+y` copies it); a harness without `harness_login_device_code` keeps the browser
-sign-in.
+`/login` (`/connexion`) checks existing logins first. For Codex, choose **This computer**
+to open a local browser or **Another device** to display a link and a one-time code
+(`ctrl+y` copies the code). The daemon advertises the available choices. Older daemons
+use their platform default. Claude Code opens its own sign-in page and accepts a pasted
+code. API providers use a masked key field. OpenCode opens a terminal.
+
+`/logout` (`/deconnexion`) lists managed connections while the session is idle.
+Check the selected account or key and press Enter to confirm, or Esc to cancel.
+Sign out of a borrowed CLI account in the original CLI. Use `/doctor` to check which
+login a new session will use.
 `/mcp` and `/mcps` open one MCP servers panel, as Grok Build's: the servers the session's engine
 gets (Claude's own file for Claude, Codex's for Codex, OpenCode's, the user's and the project's for
 every engine), grouped by origin with their counts, each with its status in brackets and its source.

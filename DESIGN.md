@@ -380,6 +380,21 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in
   `FAINT` closes it. Engines that sign in through their own terminal (OpenCode) open nothing here:
   the footer says where to go.
+  Once an attempt ends, its code and link are unavailable to every shortcut. In a small
+  terminal the retry hint takes precedence over the full text of the failure. A late
+  acknowledgement of a pasted Claude code confirms delivery in the footer only.
+  Saving another API key selects its exact instance for new sessions while it is ready.
+  A disappearing CLI instance loses its cached check. Enter retries a failed initial
+  engine lookup once, keeping the draft until a destination is known.
+  When Codex advertises sign-in methods, show its supported choices before starting OAuth.
+  Use the browser on this computer or a code on another device. If a CLI session is
+  already available, keep it as the first choice. Neither flow signs out the CLI.
+  Older daemons select their platform default. An authorization link or code never enters
+  the debug log. Only the matching attempt can complete a pending dialog.
+- **Sign out** (`/logout`, `/deconnexion`). While idle, list managed subscriptions,
+  individual saved keys and agent connections. Show the selected target again before
+  confirming with Enter. Escape leaves it untouched. Explain borrowed CLI logins without
+  offering to delete them. Refresh account checks after sign-out, including on failure.
   In the Bash harness the same picker marks a missing CLI. Selecting a provider gives its CLI the
   current terminal for OAuth, then restores orcli and refreshes the account without changing engines.
 - **Connect an OpenAI-compatible endpoint**. The kernel flag `providers.declarative` exposes

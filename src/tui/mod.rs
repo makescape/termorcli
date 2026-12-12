@@ -32,6 +32,7 @@ mod help;
 mod history;
 mod icon;
 pub(crate) mod keymap;
+mod logout;
 mod markdown;
 mod mcp_panel;
 mod modal;
@@ -2581,6 +2582,15 @@ mod tests {
             "{rows}"
         );
         assert!(linked.drawn.borrow().links.is_empty());
+    }
+
+    #[test]
+    fn login_regression_retry_survives_a_long_error_in_ten_rows() {
+        let mut app = claude_box(None);
+        app.update(Msg::Reply(Call::Login(0), Err("refusée ".repeat(100))));
+        let rows = screen(&mut app, 32, 10).join("\n");
+        assert!(rows.contains("refusée") && rows.contains('…'), "{rows}");
+        assert!(rows.contains("/login pour réessayer"), "{rows}");
     }
 
     #[test]
