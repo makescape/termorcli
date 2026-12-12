@@ -252,8 +252,8 @@ impl Defaults {
         }
         prefer!(self, layer; engine, model, effort, mode, lang);
         prefer!(self.chrome, layer.chrome;
-            alerts, notify, hooks, terminal_title, theme, reduced_motion, mouse, queue_during_turn, vim, status_line, timestamps,
-            density, snap_prompt_to_top, update, update_channel,
+            alerts, notify, hooks, terminal_title, theme, reduced_motion, mouse, queue_during_turn, vim,
+            composer_context, status_line, timestamps, density, snap_prompt_to_top, update, update_channel,
         );
         self.chrome.keys.extend(layer.chrome.keys);
     }
@@ -389,6 +389,9 @@ fn read_layer(
                 defaults.chrome.queue_during_turn = Some(boolean(value, path, &key)?)
             }
             "vim" => defaults.chrome.vim = Some(boolean(value, path, &key)?),
+            "composer_context" => {
+                defaults.chrome.composer_context = Some(boolean(value, path, &key)?)
+            }
             "status_line" => {
                 let items = value
                     .as_array()
@@ -589,6 +592,7 @@ mod tests {
             (r#"{"hooks": {"session_start": ["fixture"]}}"#, "hooks"),
             (r#"{"profiles": {}}"#, "profiles"),
             (r#"{"theme": true}"#, "theme"),
+            (r#"{"composer_context": "on"}"#, "composer_context"),
             (r#"{"status_line": ["imaginary"]}"#, "status_line"),
         ] {
             std::fs::write(&project, input).unwrap();
@@ -689,13 +693,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
         let base = serde_json::json!({
-            "alerts": "bell", "terminal_title": false, "theme": "dark",
+            "alerts": "bell", "terminal_title": false, "theme": "dark", "composer_context": false,
             "reduced_motion": false, "mouse": false, "queue_during_turn": false,
             "vim": false, "status_line": ["engine"], "timestamps": false, "density": "compact", "snap_prompt_to_top": false,
             "keys": {"commands": "f2"}, "update": "disable"
         });
         let override_layer = serde_json::json!({
-            "alerts": "off", "terminal_title": true, "theme": "light",
+            "alerts": "off", "terminal_title": true, "theme": "light", "composer_context": true,
             "reduced_motion": true, "mouse": true, "queue_during_turn": true,
             "vim": true, "status_line": ["clock", "cost"], "timestamps": true, "density": "detailed", "snap_prompt_to_top": true,
             "keys": {"commands": "f8"}, "update": "notify"

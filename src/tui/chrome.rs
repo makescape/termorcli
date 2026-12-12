@@ -17,6 +17,7 @@ pub struct Settings {
     pub mouse: Option<bool>,
     pub queue_during_turn: Option<bool>,
     pub vim: Option<bool>,
+    pub composer_context: Option<bool>,
     pub status_line: Option<Vec<StatusItem>>,
     /// `false`: the messages of the conversation do not show the time they were written.
     pub timestamps: Option<bool>,
@@ -177,6 +178,10 @@ impl Density {
 }
 
 impl Settings {
+    pub fn show_composer_context(&self) -> bool {
+        self.composer_context.unwrap_or(true)
+    }
+
     pub fn motion_reduced(&self) -> bool {
         self.reduced_motion == Some(true)
             || std::env::var_os("NO_MOTION").is_some()

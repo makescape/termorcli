@@ -151,13 +151,16 @@ fn group(lines: &mut Vec<Line<'static>>, title: Option<&str>, rows: Vec<Line<'st
 
 /// A gauge of `cells` cells, `used` percent of it filled: red from 90, yellow from 70.
 fn bar(used: f64, cells: usize) -> Spans {
-    let used = used.clamp(0.0, 100.0);
-    let filled = ((used / 100.0 * cells as f64).round() as usize).min(cells);
     let color = match used {
         used if used >= 90.0 => RED,
         used if used >= 70.0 => YELLOW,
         _ => MUTED,
     };
+    gauge(used, cells, color)
+}
+
+pub(super) fn gauge(percent: f64, cells: usize, color: Color) -> Spans {
+    let filled = (percent.clamp(0.0, 100.0) / 100.0 * cells as f64).round() as usize;
     vec![
         Span::styled("█".repeat(filled), theme::on_canvas(color)),
         Span::styled("░".repeat(cells - filled), theme::on_canvas(FAINT)),
@@ -1133,6 +1136,10 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
             )
             .to_owned(),
             switch(chrome.queue_during_turn, false),
+        ),
+        (
+            tr!("Composer context", "Contexte dans la saisie").to_owned(),
+            switch(chrome.composer_context, true),
         ),
         (
             tr!("Message times", "Heure des messages").to_owned(),

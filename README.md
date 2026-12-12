@@ -423,15 +423,19 @@ are configured by the user. Local project defaults apply to local sessions.
 `ORCLI_LANG` sets the fallback language when the options and files supply none.
 A resumed session keeps its engine and account.
 
-Above the prompt, `Context 64k / 256k · 75% left` means the last request used
-64,000 tokens of the model's 256,000-token window. The percentage tells you how
-much room remains in the conversation. Account limits are shown separately by
-`quota`. On narrow terminals the line shortens to `Context 75% left`, then hides
-the item if it cannot fit. It also hides it until the model reports enough data.
+The sidebar gauge and the bottom edge of the prompt show the remaining model
+context. For example, `Context 64k / 256k · 75% left` means the last request used
+64,000 tokens of a 256,000-token window. The gauge shrinks as the window fills.
+Account limits are separate. On a narrow terminal the prompt label shortens
+to `Context 75% left`, then `Ctx 75% left`, and disappears if there is no room.
+
+Open `/config` and press Enter on **Composer context** to hide or show the label.
+This saves `"composer_context": false` or `true` (the default) in your user
+`config.json`. The sidebar gauge stays visible when the sidebar is open.
 
 Omit `status_line` or set it to `[]` for the default display. A nonempty array
 selects the items and their order. For example, `"status_line": ["branch", "context", "clock"]`
-keeps context between the branch and clock, while `"status_line": ["branch"]` hides it.
+adds a separate copy of the context reading above the prompt, between the branch and clock.
 Available items are `engine`, `model`, `effort`, `mode`, `context`, `cost`,
 `branch`, `folder`, `quota` and `clock`.
 

@@ -12680,6 +12680,22 @@ impl App {
             "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
             "review" => self.open_review(),
             "lang" => self.open_languages(),
+            "config" => {
+                let hint = if self.settings.chrome.show_composer_context() {
+                    tr!("On · Select to hide", "Activé · Choisir pour masquer")
+                } else {
+                    tr!("Off · Select to show", "Désactivé · Choisir pour afficher")
+                };
+                self.dialog = Some(Dialog::Picker(Picker::new(
+                    PickerKind::Config,
+                    tr!("Settings", "Réglages"),
+                    vec![Choice::new(
+                        "composer_context",
+                        tr!("Composer context", "Contexte dans la saisie"),
+                        hint,
+                    )],
+                )));
+            }
             "theme" => {
                 let mut choices = vec![
                     Choice::new("auto", tr!("Automatic", "Automatique"), ""),
@@ -13183,6 +13199,24 @@ impl App {
                     Lang::En
                 });
                 self.toast(tr!("Language: English", "Langue : français"));
+            }
+            PickerKind::Config => {
+                let show = !self.settings.chrome.show_composer_context();
+                if let Some(user) = &self.settings.user {
+                    if let Err(error) = crate::config::set(
+                        &user.join("config.json"),
+                        "composer_context",
+                        Value::Bool(show),
+                    ) {
+                        return self.flash(error);
+                    }
+                }
+                self.settings.chrome.composer_context = Some(show);
+                self.toast(if show {
+                    tr!("Composer context shown", "Contexte affiché dans la saisie")
+                } else {
+                    tr!("Composer context hidden", "Contexte masqué dans la saisie")
+                });
             }
             PickerKind::Theme => {
                 let name = choice.id.as_str();
@@ -21671,6 +21705,8 @@ mod tests {
             "sessions",
             "sidebar",
             "panneau",
+            "config",
+            "réglages",
             "theme",
             "thème",
         ];

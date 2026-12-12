@@ -294,6 +294,7 @@ bindings! {
     "login" => Command("login"), [], "Sign in to a provider", "Se connecter à un fournisseur";
     "logout" => Command("logout"), [], "Sign out of a provider", "Se déconnecter d’un fournisseur";
     "lang" => Command("lang"), [], "Choose a language", "Choisir la langue";
+    "config" => Command("config"), [], "Display settings", "Réglages d’affichage";
     "theme" => Command("theme"), [], "Choose a theme", "Choisir le thème";
     "density" => Command("density"), [], "Choose how many steps show", "Choisir la densité des étapes";
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";

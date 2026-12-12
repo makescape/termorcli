@@ -179,10 +179,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   outside a repository; read from `HEAD`, a worktree's `.git` file followed, at most every two
   seconds), then the folder shortened in `TEXT`: the home folder as `~`, every folder but the
   last two by its first letter (`~/D/l/sandbox/orcharness`), then ` · no project` (` · sans
-  projet`) in `FAINT` for a session working in a folder of its own. In a session, on the right: the context
-  `29k / 256k` (French `29 k / 256 k`) in `STRONG` once the activity knows it (`YELLOW` from 70 %,
-  `RED` from 90 %; the tokens alone without the window), then `│` in `FAINT` and `[Sidebar]`
-  (`[Panneau]`) in `HINT`, a click away from toggling the sidebar as `ctrl+b` does. The right side
+  projet`) in `FAINT` for a session working in a folder of its own. In a session, the right side
+  holds `[Sidebar]` (`[Panneau]`) in `HINT`, a click away from toggling the sidebar as `ctrl+b` does. It
   goes first when the row cannot keep 24 columns of the folder, then the folder is cut.
 - **Session**: the first row, the conversation on the left, read as a chat, a status line, a row
   for what is new below or a toast, then the composer or a permission card in its place. From 110
@@ -234,11 +232,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   same actions open or close a right-hand panel over the conversation, on `SURFACE` since it lies
   over it, with `Esc:close` in the footer. Esc dismisses it without changing the saved choice or
   the draft.
-- **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
-  `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
-  (French: `Outils utilisés  4`). The
-  value in `STRONG` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
-  `HINT`, `…` while it is not known. They are read from the
+- **Sidebar context**. The heading `Context` has `95% left` aligned right. The gauge below
+  fills with the percentage **remaining**. Both are green below 70% used, yellow from
+  70% used and red from 90% used. Follow with `12,547 / 258k tokens used`, `$0.12 spent`
+  and `Tools Used  4`. In French, show `Contexte`, `95 % restants`,
+  `12 547 / 258 k jetons utilisés`, `0,12 $ dépensés` and `Outils utilisés  4`.
+  Without a reliable window show the known token count alone, or `…` if unknown.
+  Leave the gauge and percentage out until both counts are available. Values are read from the
   task's journal when a turn ends and when a past session opens: the tokens of the last request to the
   model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
   the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
@@ -268,8 +268,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     keys; find: `Enter:next match  │  Esc:close`; the shell: `Enter:run  │  Esc:leave shell`.
   A message wins over the hints, in `STRONG`, for 5 s: what went wrong, what is under way
   (`reading file lines…`); a confirmation is a toast instead. The address of a link under the
-  mouse wins over all. The folder moved to the first row, the mode to the composer's border and
-  the context to the first row: the footer no longer says them.
+  mouse wins over all. The folder is on the first row. The mode and context are on the
+  composer's border.
 - **Toasts**, as Grok's: a confirmation (`copied`, the effort `ctrl+t` chose, plan or build mode,
   the language, a session renamed, exported, archived or restored) is `✓ text` in bold `TEXT`,
   right-aligned on the row above the composer, for as long as a footer message stays.
@@ -489,9 +489,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     names: `◆ Messages  1.3k tokens  (0.5%)`, the share of the window it reported. An engine that
     reports a total only (Codex, ACP agents) has no such rows: nothing is split or estimated here.
   - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
-    mouse, queuing during a turn, message times, tool density, prompt to the top on send,
+    mouse, queuing during a turn, composer context, message times, tool density, prompt to the top on send,
     remapped keys), `(default)` in `FAINT` after one the file does not set, then the path of
-    `config.json`. Read only: the file is edited by hand, but for the density `/density` writes.
+    `config.json`. This tab is read-only. Use `/config` to change the composer context setting.
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
     read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
@@ -816,19 +816,20 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `<engine> is waiting for the model`. Before these words, a bar of those three steps, four cells
   each: `━` `TEXT` for the steps done, a light (bold `STRONG`) running along the current one, `─`
   `FAINT` for the steps to come. How to interrupt is in the footer.
-- **Context on the status line**: by default, both at idle and during a turn, show
-  `Context 64k / 256k · 75% left` (French `Contexte 64 k / 256 k · 75 % restants`) after
-  the current activity. The counts are tokens used and window size. The remaining
-  percentage is bold `STRONG`, `YELLOW` from 70% used and `RED` from 90% used, with
-  a floor of 0% left. Use the latest measurement for this session and model. Omit
-  the item until both counts are known and the window is positive. Keep the controls
-  on the right. If space is short, use `Context 75% left` (`Contexte 75 % restants`),
-  then omit the whole item, including its separator.
-- **Configurable status line**: a nonempty `status_line` replaces the default items in display order:
+- **Composer context**. The left end of the bottom border shows
+  `Context 13k / 258k · 95% left` (French `Contexte 13 k / 258 k · 95 % restants`).
+  Use the sidebar's remaining percentage and colours. Keep Shell or Vim first and
+  preserve the model controls on the right. Shorten to `Context 95% left`, then
+  `Ctx 95% left` when needed. Omit the whole label if it still does not fit.
+  Unknown or invalid measurements leave the border clear.
+- **Settings**. `/config` (`/réglages`) opens a quick list. Select `Composer context`
+  (`Contexte dans la saisie`) to toggle the label and save `composer_context` in the
+  user settings. It starts enabled and is independent of the sidebar.
+- **Configurable status line**. A nonempty `status_line` adds items in display order.
   `engine`, `model`, `effort`, `mode`, `context`, `cost`, `branch`, `folder`,
   `quota` and `clock`. They follow the current turn state and notices, and use
   the remaining space before the controls. Unknown values are left out. An empty
-  list keeps the default display. Leave `context` out of a nonempty list to hide it.
+  list keeps the default display. Only an explicit `context` adds a copy on this line.
   The clock uses local time.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │

@@ -1868,10 +1868,12 @@ mod tests {
         );
         app.settings.chrome.status_line = Some(Vec::new());
         assert_eq!(screen(&mut app, 160, 45), default);
+        app.settings.chrome.composer_context = Some(false);
         app.settings.chrome.status_line = Some(vec![Mode]);
         let hidden = screen(&mut app, 160, 45);
-        assert!(!has(&hidden, "restants"));
-        assert!(has(&hidden, "25 / 100 │ [Panneau]"));
+        assert!(!has(&hidden, "Contexte 25 / 100"));
+        assert!(has(&hidden, "25 / 100 jetons utilisés"));
+        assert!(!hidden[1].contains("25 / 100"));
 
         app.settings.chrome.status_line = Some(vec![Mode, Folder, Context, Cost, Quota, Clock]);
         app.quotas = json!({ "windows": [
@@ -1882,6 +1884,134 @@ mod tests {
         assert!(has(&shown, "auto · /projets/demo · Contexte 25 / 100 · 75 % restants · 1,25 $ · Limite de la semaine : 80 % utilisé"), "{shown:#?}");
         assert!(redraw_after(&mut app, [Msg::Tick]));
         assert!(!redraw_after(&mut app, [Msg::Tick]));
+    }
+
+    #[test]
+    fn composer_context_and_sidebar_share_the_reading_without_repeating_it_above() {
+        use crate::i18n::{with, Lang};
+        for (lang, full, short, remaining, detail, stop) in [
+            (
+                Lang::En,
+                "Context 13k / 258k · 95% left",
+                "Context 95% left",
+                "95% left",
+                "12,547 / 258k tokens used",
+                "[stop]",
+            ),
+            (
+                Lang::Fr,
+                "Contexte 13 k / 258 k · 95 % restants",
+                "Contexte 95 % restants",
+                "95 % restants",
+                "12 547 / 258 k jetons utilisés",
+                "[arrêt]",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("codex", "Codex"));
+                app.settings.model = Some("GPT-6.3-Astra".into());
+                app.activity.tokens = Some(12_547);
+                app.activity.window = Some(258_000);
+                app.busy = true;
+                app.transcript.delta("text", "Hello");
+                for (columns, label) in [(120, full), (80, full), (60, short), (42, "")] {
+                    let rows = screen(&mut app, columns, 40);
+                    let border = rows
+                        .iter()
+                        .find(|s| s.contains('╰') && s.contains("auto ─╯"))
+                        .unwrap();
+                    assert!(border.contains("GPT-6.3-Astra"), "{border}");
+                    if label.is_empty() {
+                        assert!(
+                            !border.contains("Context") && !border.contains("95"),
+                            "{border}"
+                        );
+                    } else {
+                        assert!(
+                            border.contains(&format!("╰─ {label} ─")),
+                            "{columns}: {border}"
+                        );
+                    }
+                    assert!(!rows[1].contains("258"));
+                    assert!(rows
+                        .iter()
+                        .any(|r| r.contains(stop) && !r.contains("Context")));
+                    assert_eq!(
+                        rows.iter().filter(|r| r.contains(remaining)).count(),
+                        usize::from(columns >= 110) + usize::from(!label.is_empty()),
+                        "{rows:#?}"
+                    );
+                    if columns >= 110 {
+                        assert!(has(&rows, detail));
+                        assert!(has(&rows, &format!("{}░░", "█".repeat(34))));
+                    }
+                }
+                app.settings.effort = Some("medium".into());
+                let narrow = screen(&mut app, 60, 30);
+                let label = tr!("Context 95% left", "Ctx 95 % restants");
+                assert!(
+                    narrow.iter().any(|row| row.contains(label)
+                        && row.contains("GPT-6.3-Astra (medium) · auto ─╯")),
+                    "{narrow:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn composer_context_setting_is_saved_without_changing_the_sidebar_or_other_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, r#"{"timestamps":false}"#).unwrap();
+        let mut app = a_turn(("codex", "Codex"));
+        app.settings.user = Some(directory.path().to_owned());
+        app.activity.tokens = Some(64_000);
+        app.activity.window = Some(256_000);
+        let open = |app: &mut App, command: &str| {
+            app.editor.set(command.into());
+            press(app, KeyCode::Enter);
+        };
+        open(&mut app, "/config");
+        let menu = screen(&mut app, 140, 38);
+        assert!(
+            has(&menu, "Contexte dans la saisie") && has(&menu, "Activé"),
+            "{menu:#?}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"timestamps":false}"#
+        );
+        open(&mut app, "/réglages");
+        press(&mut app, KeyCode::Enter);
+        let hidden = screen(&mut app, 140, 38);
+        assert!(!has(&hidden, "Contexte 64 k / 256 k"));
+        assert!(has(&hidden, "64 000 / 256 k jetons utilisés") && has(&hidden, "75 % restants"));
+        let (defaults, _) = crate::config::resolve(Some(&path), None, None).unwrap();
+        assert_eq!(defaults.chrome.composer_context, Some(false));
+        assert_eq!(defaults.chrome.timestamps, Some(false));
+        app.settings.chrome = defaults.chrome;
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            open(&mut app, "/config");
+            let menu = screen(&mut app, 140, 38);
+            assert!(
+                has(&menu, "Composer context") && has(&menu, "Off"),
+                "{menu:#?}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(has(
+                &screen(&mut app, 80, 30),
+                "╰─ Context 64k / 256k · 75% left"
+            ));
+        });
+        let (defaults, _) = crate::config::resolve(Some(&path), None, None).unwrap();
+        assert_eq!(defaults.chrome.composer_context, Some(true));
+        std::fs::write(&path, "invalid").unwrap();
+        open(&mut app, "/config");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.flash_text().unwrap().contains("config.json"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid");
+        assert_eq!(app.settings.chrome.composer_context, Some(true));
     }
 
     #[test]
@@ -1905,6 +2035,8 @@ mod tests {
         ] {
             with(lang, || {
                 let mut app = a_turn(("codex", "Codex"));
+                app.settings.chrome.status_line = Some(vec![chrome::StatusItem::Context]);
+                app.settings.chrome.composer_context = Some(false);
                 app.busy = true;
                 app.activity.tokens = Some(64_000);
                 app.activity.window = Some(256_000);
@@ -4517,11 +4649,12 @@ mod tests {
         assert_eq!(buffer[(x + 3, y)].fg, theme::RED);
         assert!(has(&wide, "/appliquer pour les reporter"));
         // Nothing read from the journal yet: the context is not known.
-        assert!(
-            has(&wide, "Contexte") && has(&wide, "0 jetons"),
-            "{wide:#?}"
-        );
-        assert!(has(&wide, "0 % utilisés") && has(&wide, "0,00 $ dépensés"));
+        let heading = wide
+            .iter()
+            .position(|row| row.ends_with("Contexte"))
+            .unwrap();
+        assert!(wide[heading + 1].ends_with("…"), "{wide:#?}");
+        assert!(!has(&wide, "restants") && has(&wide, "0,00 $ dépensés"));
         assert!(has(&wide, "Outils utilisés  0"));
         // The turn ends: the journal says what it spent.
         app.update(Msg::Daemon(Incoming::Event(
@@ -4537,16 +4670,22 @@ mod tests {
             ])),
         ));
         let after = screen(&mut app, 130, 30);
-        assert!(has(&after, "12 345 jetons"), "{after:#?}");
-        assert!(has(&after, "6 % utilisés") && has(&after, "0,12 $ dépensés"));
+        assert!(has(&after, "12 345 / 200 k jetons utilisés"), "{after:#?}");
+        assert!(after
+            .iter()
+            .any(|row| row.contains("Contexte ") && row.ends_with("94 % restants")));
+        assert!(has(&after, "0,12 $ dépensés"));
         assert!(has(&after, "Outils utilisés  1") && !has(&after, "Tours"));
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 130, 30);
-            assert!(has(&english, "Context") && has(&english, "12,345 tokens"));
-            assert!(has(&english, "6% used") && has(&english, "$0.12 spent"));
+            assert!(has(&english, "Context") && has(&english, "12,345 / 200k tokens used"));
+            assert!(english
+                .iter()
+                .any(|row| row.contains("Context ") && row.ends_with("94% left")));
+            assert!(has(&english, "$0.12 spent"));
             assert!(has(&english, "Tools Used  1"), "{english:#?}");
         });
-        // The first row, as Grok's: the folder, then the context and the sidebar's toggle.
+        // The folder and sidebar toggle stay on the first row. Context moves to the border.
         // Under a blank row, two columns in, as Grok's.
         assert!(
             after[0].trim_end_matches('│').trim().is_empty(),
@@ -4554,29 +4693,30 @@ mod tests {
         );
         assert!(after[1].starts_with("  /projets/demo"), "{after:#?}");
         assert!(
-            after[1].contains("12 k / 200 k │ [Panneau]  │"),
+            after[1].contains("[Panneau]  │") && !after[1].contains("200 k"),
             "{}",
             after[1]
         );
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 130, 30);
             assert!(
-                english[1].contains("12k / 200k │ [Sidebar]"),
+                english[1].contains("[Sidebar]") && !english[1].contains("200k"),
                 "{}",
                 english[1]
             );
         });
-        // Too narrow for the sidebar: the conversation keeps the whole width, the context
-        // stays on the first row.
+        // Without the sidebar, the context is still on the composer.
         let narrow = screen(&mut app, 80, 30);
         assert!(has(&narrow, "◆ print(1)") && !has(&narrow, "Changements"));
         assert!(
-            narrow[1].ends_with("12 k / 200 k │ [Panneau]"),
+            narrow[1].ends_with("[Panneau]") && !narrow[1].contains("200 k"),
             "{}",
             narrow[1]
         );
+        assert!(has(&narrow, "╰─ Contexte 12 k / 200 k · 94 % restants"));
+        assert!(screen(&mut app, 34, 30)[1].ends_with("[Panneau]"));
         // Too narrow for both: the folder keeps the row.
-        let tight = screen(&mut app, 34, 30);
+        let tight = screen(&mut app, 24, 30);
         assert_eq!(tight[1], "  /projets/demo");
     }
 
@@ -4584,6 +4724,8 @@ mod tests {
     fn the_status_line_names_the_step_running_and_stop_stops_the_turn() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
+        app.settings.chrome.status_line = Some(vec![chrome::StatusItem::Context]);
+        app.settings.chrome.composer_context = Some(false);
         app.update(engines());
         type_text(&mut app, "lance les tests");
         press(&mut app, KeyCode::Enter);
@@ -6546,10 +6688,14 @@ mod tests {
         let (x, y) = locate(&buffer, "Lieu").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::STRONG);
         // The context: yellow from 70 %, red from 90 %.
-        for (tokens, expected) in [(50, theme::STRONG), (75, theme::YELLOW), (95, theme::RED)] {
+        for (tokens, expected) in [(69, theme::GREEN), (70, theme::YELLOW), (90, theme::RED)] {
             app.activity.tokens = Some(tokens);
             app.activity.window = Some(100);
-            assert_eq!(colour(&mut app, &format!("{tokens} % utilisés")), expected);
+            assert_eq!(
+                colour(&mut app, &format!("{} % restants", 100 - tokens)),
+                expected
+            );
+            assert_eq!(colour(&mut app, "█"), expected);
         }
         app.lost = true;
         assert_eq!(colour(&mut app, "arrêté"), theme::RED);

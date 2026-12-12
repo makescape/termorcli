@@ -526,7 +526,7 @@ fn mode_look(mode: &str, bash: bool) -> (Option<(String, Style)>, Color) {
     }
 }
 
-/// The composer's bottom border: `! Shell` on its left in shell mode; on its right
+/// The composer's bottom border: context after any Shell or Vim label on the left, and
 /// `─ GPT-6.2-Sol (high, Fast) · plan ─╯`, each part a click away from its list.
 /// When the border is too short, the speed goes first, then the effort, then the model
 /// is cut; the mode's word stays.
@@ -609,6 +609,17 @@ fn border_labels(
         return;
     };
     let label: usize = wide(&parts);
+    if app.settings.chrome.show_composer_context() {
+        // Keep a trailing space and one cell of the border before the model.
+        let available = room.saturating_sub(label + 2);
+        if let Some([mut prefix, mut remaining]) = context_label(&app.activity, " ", available) {
+            prefix.style = dim(prefix.style);
+            remaining.style = dim(remaining.style);
+            let line = Line::from(vec![prefix, remaining, Span::raw(" ")]);
+            let rect = Rect::new(area.x + 2 + left as u16, y, line.width() as u16, 1);
+            frame.render_widget(Paragraph::new(line), rect);
+        }
+    }
     let mut x = area.right() - 3 - label as u16;
     let mut spans = vec![Span::styled(" ", theme::fg(FAINT))];
     for (span, command) in parts {
@@ -649,6 +660,7 @@ fn quick(kind: PickerKind) -> bool {
             | PickerKind::Speed
             | PickerKind::Mode
             | PickerKind::Lang
+            | PickerKind::Config
             | PickerKind::Theme
             | PickerKind::Density
     )
@@ -2050,26 +2062,33 @@ fn stop_label() -> &'static str {
     tr!("[stop]", "[arrêt]")
 }
 
-fn context_color(used: u64) -> Color {
-    match used {
+fn remaining_context(used: u64) -> (u64, Color, String) {
+    let color = match used {
         90.. => RED,
         70.. => YELLOW,
-        _ => STRONG,
-    }
+        _ => GREEN,
+    };
+    let left = 100_u64.saturating_sub(used);
+    let label = match left {
+        1 => tr!("1% left", "1 % restant").to_owned(),
+        _ => trf!("{left}% left", "{left} % restants"),
+    };
+    (left, color, label)
 }
 
-/// Keep the percentage and its meaning together, even beside a long action.
-fn status_context(
+/// The composer and the optional status item shorten or disappear as a unit.
+fn context_label(
     activity: &activity::Activity,
     separator: &str,
     room: usize,
 ) -> Option<[Span<'static>; 2]> {
-    let used = activity.percent()?;
-    let left = 100_u64.saturating_sub(used);
-    let remaining = trf!("{left}% left", "{left} % restants");
-    let label = tr!("Context", "Contexte");
+    let (_, color, remaining) = remaining_context(activity.percent()?);
+    let available = room.checked_sub(width(separator) + 1 + width(&remaining))?;
+    let label = [tr!("Context", "Contexte"), "Ctx"]
+        .into_iter()
+        .find(|label| width(label) <= available)?;
     let mut prefix = format!("{separator}{label} ");
-    let available = room.checked_sub(width(&prefix) + width(&remaining))?;
+    let available = available - width(label);
     let counts = format!(
         "{} / {} · ",
         short_count(activity.tokens?),
@@ -2080,7 +2099,7 @@ fn status_context(
     }
     Some([
         Span::styled(prefix, theme::fg(TEXT)),
-        Span::styled(remaining, theme::bold(context_color(used))),
+        Span::styled(remaining, theme::bold(color)),
     ])
 }
 
@@ -2091,13 +2110,9 @@ fn status_context(
 fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
     use super::chrome::StatusItem::*;
     let mut line = turn_status_line(app, sidebar, room);
-    let items = app
-        .settings
-        .chrome
-        .status_line
-        .as_deref()
-        .filter(|items| !items.is_empty())
-        .unwrap_or(&[Context]);
+    let Some(items) = &app.settings.chrome.status_line else {
+        return line;
+    };
     let folder = app
         .worktree
         .as_ref()
@@ -2115,7 +2130,7 @@ fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
             Effort => app.effort_name(),
             Mode => Some(app.settings.mode.clone()),
             Context => {
-                if let Some(spans) = status_context(&app.activity, separator, room - used) {
+                if let Some(spans) = context_label(&app.activity, separator, room - used) {
                     used += spans.iter().map(Span::width).sum::<usize>();
                     line.spans.extend(spans);
                 }
@@ -2408,8 +2423,7 @@ fn read_branch(folder: &std::path::Path) -> Option<String> {
 }
 
 /// The first row, as Grok's: the Git branch in `FAINT`, the folder shortened in `TEXT`
-/// and `extra` after it; on the right, the context `29k / 256k` in `STRONG` once known
-/// (`YELLOW` from 70 %, `RED` from 90 %), then `│` and `[Sidebar]`, a click away, when
+/// and `extra` after it. On the right sits the clickable `[Sidebar]` label when
 /// `toggle`. The right side goes first when the row is short, then the left is cut.
 fn top_row(
     frame: &mut Frame,
@@ -2422,22 +2436,7 @@ fn top_row(
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let mut right: Vec<Span> = Vec::new();
-    if let Some(tokens) = app.activity.tokens {
-        let color = context_color(app.activity.percent().unwrap_or(0));
-        let context = match app.activity.window {
-            Some(window) => format!("{} / {}", short_count(tokens), short_count(window)),
-            None => short_count(tokens),
-        };
-        right.push(Span::styled(context, theme::fg(color)));
-    }
     let label = tr!("[Sidebar]", "[Panneau]");
-    if toggle {
-        if !right.is_empty() {
-            right.push(Span::styled(" │ ", theme::fg(FAINT)));
-        }
-        right.push(Span::styled(label, theme::fg(HINT)));
-    }
     // On the opening screen, as Grok's: the branch `STRONG` dimmed and the folder `FAINT`;
     // in a session the branch `FAINT` and the folder `TEXT`.
     let (branch_style, folder_style) = match home {
@@ -2459,14 +2458,15 @@ fn top_row(
     ));
     left.extend(extra);
     let left_width: usize = left.iter().map(Span::width).sum();
-    let mut right_width: usize = right.iter().map(Span::width).sum();
     let columns = usize::from(area.width);
     // The right side keeps its place while the folder keeps 24 columns.
-    if right_width > 0 && right_width + 2 + left_width.min(24) > columns {
-        right.clear();
-        right_width = 0;
-    }
-    let room = columns.saturating_sub(if right_width > 0 { right_width + 2 } else { 0 });
+    let right_width = width(label);
+    let show_toggle = toggle && right_width + 2 + left_width.min(24) <= columns;
+    let room = if show_toggle {
+        columns - right_width - 2
+    } else {
+        columns
+    };
     let text: String = left.iter().map(|span| span.content.as_ref()).collect();
     let line = match left_width > room {
         // Too long: one span, cut, in the folder's colour.
@@ -2474,12 +2474,15 @@ fn top_row(
         false => Line::from(left),
     };
     frame.render_widget(Paragraph::new(line), area);
-    if right_width == 0 {
+    if !show_toggle {
         return;
     }
-    frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
-    if toggle && app.dialog.is_none() {
-        let wide = width(label) as u16;
+    frame.render_widget(
+        Paragraph::new(Span::styled(label, theme::fg(HINT))).right_aligned(),
+        area,
+    );
+    if app.dialog.is_none() {
+        let wide = right_width as u16;
         app.drawn.borrow_mut().toolbar.push((
             Area {
                 x: area.right() - wide,
@@ -2816,10 +2819,8 @@ fn pair(label: &str, value: &str, room: usize, color: Color) -> Line<'static> {
     ])
 }
 
-/// The sidebar's Context section, as OpenCode shows it: the tokens of the context, the
-/// share of the model's window they fill, what the task cost, then the tool calls it made.
-/// A value not known yet is 0, until the harness says more (live, as the turn goes).
-fn context_lines(app: &App) -> Vec<Line<'static>> {
+/// The sidebar gauge shows space left. The count below it is what the request used.
+fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
     let known = &app.activity;
     let value = |text: String, unit: String| {
         Line::from(vec![
@@ -2827,22 +2828,38 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
             Span::styled(unit, theme::fg(HINT)),
         ])
     };
-    let percent = known.percent().unwrap_or(0);
-    let percent_color = context_color(percent);
-    let percent = match i18n::lang() {
-        i18n::Lang::En => format!("{percent}%"),
-        i18n::Lang::Fr => format!("{percent} %"),
-    };
-    vec![
-        Line::styled(tr!("Context", "Contexte").to_owned(), theme::bold(TEXT)),
-        value(
-            activity::count(known.tokens.unwrap_or(0)),
-            tr!(" tokens", " jetons").to_owned(),
-        ),
-        Line::from(vec![
-            Span::styled(percent, theme::fg(percent_color)),
-            Span::styled(tr!(" used", " utilisés").to_owned(), theme::fg(HINT)),
-        ]),
+    let title = tr!("Context", "Contexte");
+    let mut lines = vec![Line::styled(title, theme::bold(TEXT))];
+    if let (Some(tokens), Some(window), Some(used)) = (known.tokens, known.window, known.percent())
+    {
+        let (left, color, remaining) = remaining_context(used);
+        let title_room = room.saturating_sub(width(&remaining));
+        if title_room > width(title) {
+            lines[0] = Line::from(vec![
+                Span::styled(pad(title, title_room), theme::bold(TEXT)),
+                Span::styled(remaining, theme::bold(color)),
+            ]);
+        } else {
+            lines.push(Line::styled(remaining, theme::bold(color)));
+        }
+        lines.push(Line::from(super::status::gauge(left as f64, room, color)));
+        let counts = format!("{} / {}", activity::count(tokens), short_count(window));
+        let unit = tr!(" tokens used", " jetons utilisés");
+        lines.push(if width(&counts) + width(unit) <= room {
+            value(counts, unit.to_owned())
+        } else {
+            Line::styled(counts, theme::fg(STRONG))
+        });
+    } else {
+        lines.push(match known.tokens {
+            Some(tokens) => value(
+                activity::count(tokens),
+                tr!(" tokens", " jetons").to_owned(),
+            ),
+            None => Line::styled("…", theme::fg(HINT)),
+        });
+    }
+    lines.extend([
         value(
             activity::dollars(known.usd.unwrap_or(0.0)),
             tr!(" spent", " dépensés").to_owned(),
@@ -2855,7 +2872,8 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
             ),
             Span::styled(known.tools.unwrap_or(0).to_string(), theme::fg(STRONG)),
         ]),
-    ]
+    ]);
+    lines
 }
 
 /// Rows of the side panel for why the sandbox confines partially.
@@ -3009,7 +3027,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         );
     }
     lines.push(Line::default());
-    lines.extend(context_lines(app));
+    lines.extend(context_lines(app, room));
     // The engine's last rate limit, under the context: the account's quota windows, the one
     // it named yellow on a warning, red once refused.
     if let Some(limit) = &app.transcript.limit {

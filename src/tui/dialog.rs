@@ -24,6 +24,7 @@ pub enum PickerKind {
     Rules,
     /// The language of the interface.
     Lang,
+    Config,
     Theme,
     /// How many of a turn's steps the conversation shows (`/density`).
     Density,
@@ -651,6 +652,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/logout",
         ),
         ("lang", "Language / Langue", "/lang"),
+        (
+            "config",
+            tr!("Display settings", "Réglages d’affichage"),
+            "/config",
+        ),
         ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
             "vim",
@@ -765,6 +771,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("copy", &["copy", "copier"]),
     ("export", &["export", "exporter"]),
     ("lang", &["lang", "langue", "language"]),
+    ("config", &["config", "réglages", "reglages"]),
     ("theme", &["theme", "thème"]),
     ("density", &["density", "densite", "densité"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
@@ -1071,6 +1078,9 @@ mod tests {
                     ("/sidebar", "sidebar"),
                     ("/panneau", "sidebar"),
                     ("/theme", "theme"),
+                    ("/config", "config"),
+                    ("/réglages", "config"),
+                    ("/reglages", "config"),
                     ("/thème", "theme"),
                     ("/density", "density"),
                     ("/densité", "density"),
@@ -1103,9 +1113,9 @@ mod tests {
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "btw",
                 "delete", "diff", "engine", "model", "effort", "speed", "plan", "place", "add-dir",
                 "skills", "agents", "workers", "init", "review", "apply", "details", "sidebar",
-                "find", "copy", "export", "login", "logout", "lang", "theme", "vim", "density",
-                "doctor", "status", "update", "mcp", "mcps", "rules", "ps", "editor", "help",
-                "quit"
+                "find", "copy", "export", "login", "logout", "lang", "config", "theme", "vim",
+                "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps", "editor",
+                "help", "quit"
             ]
         );
         let hint = |lang, id| {
