@@ -131,7 +131,7 @@ if [ "$bash_harness" = 1 ]; then
     step "$(t 'Building the Bash harness' 'Compilation du harness Bash')"
     (cd "$harness" && cargo "${build_args[@]}" -p orcharness-bash --bin orcharness-bash)
     bash_bin="$harness/target/$flavor/orcharness-bash"
-    "$cli" check-package "$bash_bin" || fail "$(t 'Bash harness refused: the previous installation stays in place' 'Harness Bash refusé : l’installation précédente reste en place')"
+    "$cli" check-package "$bash_bin" || fail "$(t 'Bash harness refused: the previous installation stays in place' "Harness Bash refusé : l’installation précédente reste en place")"
     trap 'rm -f "$home/bin/orcharness-bash.new.$$" "$home/bin/orcli.new.$$"' EXIT
     stage "$bash_bin" "$home/bin/orcharness-bash" 755
     stage "$cli" "$home/bin/orcli" 755
@@ -173,13 +173,14 @@ elif [ "$skip_harness" = 0 ]; then
         else
             digest="$(shasum -a 256 "$staging/bin/orcharness-kernel-claude-sdk" | cut -d' ' -f1)"
         fi
-        [ "$(json_text "$staging/bin/bridge.json" executable)" = orcharness-kernel-claude-sdk ] \
-            && [ "$(json_text "$staging/bin/bridge.json" sha256)" = "$digest" ] \
-            || fail "$(t "the bridge.json of $harness/kernel/claude-sdk/dist does not match the bridge: run bun run build in claude-sdk again" "le bridge.json de $harness/kernel/claude-sdk/dist ne correspond pas au pont : relance bun run build dans claude-sdk")"
+        if [ "$(json_text "$staging/bin/bridge.json" executable)" != orcharness-kernel-claude-sdk ] ||
+            [ "$(json_text "$staging/bin/bridge.json" sha256)" != "$digest" ]; then
+            fail "$(t "the bridge.json of $harness/kernel/claude-sdk/dist does not match the bridge: run bun run build in claude-sdk again" "le bridge.json de $harness/kernel/claude-sdk/dist ne correspond pas au pont : relance bun run build dans claude-sdk")"
+        fi
     else
-        printf "$(t '    no Claude SDK bridge for %s: the Claude engine will not start. To add it: cd %s/kernel/claude-sdk && bun install && bun run build, then run this script again' \
-            '    pont Claude SDK absent pour %s : le moteur Claude ne démarrera pas. Pour l’ajouter : cd %s/kernel/claude-sdk && bun install && bun run build, puis relance ce script')\n" \
-            "${host:-$(t 'this system' 'ce système')}" "$harness"
+        host_label="${host:-$(t 'this system' 'ce système')}"
+        printf '    %s\n' "$(t "no Claude SDK bridge for $host_label: the Claude engine will not start. To add it: cd $harness/kernel/claude-sdk && bun install && bun run build, then run this script again" \
+            "pont Claude SDK absent pour $host_label : le moteur Claude ne démarrera pas. Pour l’ajouter : cd $harness/kernel/claude-sdk && bun install && bun run build, puis relance ce script")"
     fi
 
     cat > "$staging/harness.json" <<EOF
@@ -229,12 +230,13 @@ if [ "$link" = 1 ]; then
     ln -sf "$home/bin/orcli" "$links/orcli"
     case ":$PATH:" in
         *":$links:"*) ;;
-        *) printf "$(t '    %s is not in PATH: add to your shell profile' '    %s n’est pas dans PATH : ajoute à ton profil de shell')\n      export PATH=\"%s:\$PATH\"\n" "$links" "$links" ;;
+        *) printf "    %s\n      export PATH=\"%s:\$PATH\"\n" \
+            "$(t "$links is not in PATH: add to your shell profile" "$links n’est pas dans PATH : ajoute à ton profil de shell")" "$links" ;;
     esac
 fi
 
 installed="$("$home/bin/orcli" --version)"
-printf "\n\033[32m$(t '%s installed in %s' '%s installé dans %s')\033[0m\n" "$installed" "$home/bin"
+printf '\n\033[32m%s\033[0m\n' "$(t "$installed installed in $home/bin" "$installed installé dans $home/bin")"
 run_args=""
 if [ "$bash_harness" = 1 ]; then
     installed_bash="$(cd -- "$home/bin" && pwd)/orcharness-bash"

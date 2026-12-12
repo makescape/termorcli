@@ -74,6 +74,6 @@ if [ "$purge" = 1 ]; then
     rm -rf "$home"
 else
     # An empty folder goes; data stays where a later install finds it.
-    rmdir "$home" 2>/dev/null || printf "$(t '    data kept in %s (--purge to delete it)' '    données conservées dans %s (--purge pour les supprimer)')\n" "$home"
+    rmdir "$home" 2>/dev/null || printf '    %s\n' "$(t "data kept in $home (--purge to delete it)" "données conservées dans $home (--purge pour les supprimer)")"
 fi
-printf "\n\033[32m$(t 'orcli uninstalled' 'orcli désinstallé')\033[0m\n"
+printf '\n\033[32m%s\033[0m\n' "$(t 'orcli uninstalled' 'orcli désinstallé')"
