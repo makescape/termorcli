@@ -1,13 +1,16 @@
 //! The state of the interface and what changes it: a key, something the daemon pushed,
 //! the answer to a call. Calls to the daemon run on their own thread and answer with a
 //! message, so the screen never waits for the harness.
+mod slash;
+
 use super::activity::{self, Activity};
 use super::attachment;
 use super::catalog::{self, Catalog};
 use super::chrome::{self, Alert};
 use super::dialog::{
-    self, Choice, Confirmation, DeviceCode, Dialog, EndpointForm, EndpointModels, EndpointStep,
-    OpenRouterConnect, OpenRouterSelection, Picker, PickerKind, Report, SignIn, SignInKind,
+    self, ArgumentRequest, Choice, Confirmation, DeviceCode, Dialog, EndpointForm, EndpointModels,
+    EndpointStep, OpenRouterConnect, OpenRouterSelection, Picker, PickerKind, Report, SignIn,
+    SignInKind,
 };
 use super::editor::Editor;
 use super::files;
@@ -341,7 +344,7 @@ pub enum Call {
     SessionArchive(bool),
     /// The conversation of a past task, for that task only.
     Transcript(String),
-    Export(super::export::Export),
+    Export(u32, super::export::Export),
     ReviewChoices(u64, PickerKind),
     Compactions(String),
     SessionPreview(String, u32),
@@ -942,6 +945,8 @@ pub struct App {
     all_sessions: Vec<Past>,
     /// The list shows every folder's sessions, not only this one's.
     pub sessions_all: bool,
+    /// The interactive /resume overlays the current screen. CLI startup has its own screen.
+    pub sessions_modal: bool,
     /// The list is in the order the sessions were created, not of their last message.
     pub sessions_by_created: bool,
     /// The state of each task this daemon has open, as it last said it: a past task that
@@ -989,6 +994,7 @@ pub struct App {
     /// then. Any edit drops it, even one an undo takes back (`update`).
     prompt_pending: Option<(u32, u64)>,
     prompts_run: u32,
+    exports: u32,
     /// The last build mode, used by `/plan` and the offer to carry out a plan.
     build_mode: String,
     /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
@@ -1280,6 +1286,7 @@ impl App {
             sessions: Vec::new(),
             all_sessions: Vec::new(),
             sessions_all: false,
+            sessions_modal: false,
             sessions_by_created: false,
             states: HashMap::new(),
             activity: Activity::default(),
@@ -1293,6 +1300,7 @@ impl App {
             prompts_read_at: None,
             prompt_pending: None,
             prompts_run: 0,
+            exports: 0,
             build_mode,
             plan_turn: false,
             files_listing: None,
@@ -3320,12 +3328,6 @@ impl App {
     }
 
     fn side_question(&mut self, question: &str) {
-        if question.is_empty() {
-            return self.flash(tr!(
-                "Usage: /btw <question>",
-                "Utilisation : /btw <question>"
-            ));
-        }
         if !self.supports("sideQuestionProtocol") {
             return self.flash(tr!(
                 "this harness does not support side questions",
@@ -3338,6 +3340,12 @@ impl App {
                 "une question à part nécessite une session active"
             ));
         };
+        if question.is_empty() {
+            return self.flash(tr!(
+                "Usage: /btw <question>",
+                "Utilisation : /btw <question>"
+            ));
+        }
         self.status_reports += 1;
         let id = self.status_reports;
         self.dialog = Some(Dialog::Report(Report {
@@ -4835,7 +4843,7 @@ impl App {
         let selected = picker.chosen();
         let choices =
             if self.models_error.is_none() && (self.models_answered || !self.models.is_empty()) {
-                self.model_choices(true)
+                self.model_choices(!picker.model_argument)
             } else {
                 Vec::new()
             };
@@ -5148,6 +5156,18 @@ impl App {
                     }
                 }
             }
+            Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::Arguments(_))) => {
+                if let Some(Dialog::Arguments(dialog::Arguments {
+                    input,
+                    error,
+                    waiting: None,
+                    ..
+                })) = &mut self.dialog
+                {
+                    input.insert_str(&text.lines().collect::<Vec<_>>().join(" "));
+                    *error = None;
+                }
+            }
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::Rename { .. })) => {
                 if let Some(Dialog::Rename {
                     input,
@@ -5205,10 +5225,7 @@ impl App {
                         .push_str(&text.lines().collect::<Vec<_>>().join(" "));
                 }
             }
-            Msg::Term(Event::Paste(text))
-                if matches!(&self.dialog, Some(Dialog::Picker(picker))
-                if matches!(picker.kind, PickerKind::OpenRouterModels | PickerKind::Endpoints | PickerKind::EndpointModels)) =>
-            {
+            Msg::Term(Event::Paste(text)) if matches!(&self.dialog, Some(Dialog::Picker(picker)) if !picker.inline) => {
                 if let Some(Dialog::Picker(picker)) = &mut self.dialog {
                     picker.filter.push_str(text.trim());
                     picker.selected = 0;
@@ -5228,7 +5245,9 @@ impl App {
                 }
             }
             Msg::Term(Event::Paste(text))
-                if self.find.is_some() && self.dialog.is_none() && self.cards.is_empty() =>
+                if self.find.is_some()
+                    && matches!(self.dialog, None | Some(Dialog::Find))
+                    && self.cards.is_empty() =>
             {
                 if let Some(find) = self.find.as_mut() {
                     find.editor
@@ -6434,6 +6453,9 @@ impl App {
                     Err(error) if show => self.flash(error),
                     Err(_) => {}
                 }
+                if show {
+                    self.finish_arguments(ArgumentRequest::Goal);
+                }
                 if mutated {
                     self.goal_read(false);
                 }
@@ -7106,7 +7128,14 @@ impl App {
                     Err(error) => {
                         self.settings.resume = None;
                         self.pending_send = None;
-                        self.flash(error);
+                        if matches!(self.dialog, Some(Dialog::LoadingSessions)) {
+                            self.dialog = Some(Dialog::Notice {
+                                title: dialog::command_title("resume"),
+                                message: error,
+                            });
+                        } else {
+                            self.flash(error);
+                        }
                     }
                 }
             }
@@ -7228,7 +7257,7 @@ impl App {
                     Err(_) => Err(failed()),
                 });
             }
-            (Call::Export(export), result) => {
+            (Call::Export(request, export), result) => {
                 let path = export.path.display();
                 match result {
                     Ok(entries) => match export.write(&entries) {
@@ -7246,6 +7275,7 @@ impl App {
                     },
                     Err(error) => self.flash(error),
                 }
+                self.finish_arguments(ArgumentRequest::Export(request));
             }
             (Call::ReviewChoices(read, kind), result) if read == self.review_reads => {
                 let Some(Dialog::Picker(picker)) = &mut self.dialog else {
@@ -7395,14 +7425,16 @@ impl App {
                                 "le prompt n’a donné aucun texte"
                             ));
                         } else {
-                            // The command typed gives way to the prompt's text, which goes
-                            // as a message typed would.
+                            self.dialog = None;
                             self.editor.set(text.to_owned());
                             self.submit_message();
+                            return;
                         }
                     }
-                    // The harness's usage or refusal; nothing is sent, the command stays.
                     Err(error) => self.flash(error),
+                }
+                if latest {
+                    self.finish_arguments(ArgumentRequest::Prompt(run));
                 }
             }
             (Call::CatalogJournal(_), Ok(events)) => {
@@ -7929,12 +7961,12 @@ impl App {
         self.toast(tr!("copied", "copié"));
     }
 
-    fn copy_answer(&mut self) {
+    fn copy_answer(&mut self, choose: bool) {
         let Some(answer) = self.transcript.last_answer(self.busy || self.halting) else {
             return self.flash(tr!("no answer to copy", "aucune réponse à copier"));
         };
         let blocks = markdown::fenced_blocks(answer);
-        if blocks.is_empty() {
+        if blocks.is_empty() && !choose {
             return self.copied(answer.to_owned());
         }
         let mut choices = vec![Choice::new(
@@ -8214,6 +8246,9 @@ impl App {
     }
 
     fn close_find(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Find)) {
+            self.dialog = None;
+        }
         if let Some(find) = self.find.take() {
             self.reading = find.before;
         }
@@ -9268,9 +9303,17 @@ impl App {
 
     /// Ctrl-C: stops the turn, else clears what is typed, else leaves.
     fn interrupt_or_quit(&mut self) {
+        if matches!(self.dialog, Some(Dialog::LoadingSessions)) {
+            return self.cancel_session_listing();
+        }
+        if matches!(self.dialog, Some(Dialog::Arguments(_))) {
+            self.prompt_pending = None;
+            self.dialog = None;
+            return;
+        }
         // The session screen is a screen of its own: leaving it leaves orcli.
         if let Some(Dialog::Picker(picker)) = &self.dialog {
-            if picker.kind == PickerKind::Session && self.task.is_none() {
+            if picker.kind == PickerKind::Session && self.task.is_none() && !self.sessions_modal {
                 self.quit = true;
                 return;
             }
@@ -9435,70 +9478,8 @@ impl App {
         if typed.trim_end().is_empty() {
             return;
         }
-        let (name, args) = dialog::slash_parts(typed);
-        if typed.starts_with('/') && dialog::command_of(name) == Some("add-dir") {
-            let path = args.unwrap_or_default().to_owned();
-            if self.add_directory(&path) {
-                self.editor.take();
-            }
+        if typed.starts_with('/') && self.submit_slash() {
             return;
-        }
-        if typed.starts_with('/') && dialog::command_of(name) == Some("btw") {
-            let question = args.unwrap_or_default().trim().to_owned();
-            self.editor.take();
-            return self.side_question(&question);
-        }
-        if typed.starts_with('/') && dialog::command_of(name) == Some("goal") {
-            let args = args.unwrap_or_default().to_owned();
-            self.editor.take();
-            return self.goal_command(&args);
-        }
-        if !typed.contains('\n') && typed.starts_with('/') {
-            if let Some(command) = dialog::command_of(name) {
-                if let Some(title) = args
-                    .map(str::trim)
-                    .filter(|title| command == "rename" && !title.is_empty())
-                {
-                    let title = title.to_owned();
-                    self.editor.take();
-                    if let Some(task) = self.task.clone() {
-                        match self.save_title(&task, &title) {
-                            Ok(false) => self.finish_rename(&task),
-                            Ok(true) => {}
-                            Err(error) => self.flash(error),
-                        }
-                    } else {
-                        self.flash(tr!(
-                            "no task in this session",
-                            "aucune tâche dans cette session"
-                        ));
-                    }
-                    return;
-                }
-                if command == "export" {
-                    let args = args.unwrap_or_default().to_owned();
-                    if self.export(&args) {
-                        self.editor.take();
-                    }
-                    return;
-                }
-                if let Some(args) = args.filter(|args| {
-                    !args.trim_end().is_empty() && dialog::value_kind(command).is_some()
-                }) {
-                    let args = args.trim_end().to_owned();
-                    return self.run_value(command, &args);
-                }
-                if args.is_none_or(|args| args.trim_end().is_empty()) {
-                    self.editor.take();
-                    return self.command(command);
-                }
-            } else {
-                let name = name.trim_start_matches('/').to_lowercase();
-                let args = args.unwrap_or_default().to_owned();
-                if self.run_custom(&name, &args) || self.run_prompt(&name) {
-                    return;
-                }
-            }
         }
         self.submit_message();
     }
@@ -10371,9 +10352,8 @@ impl App {
             .find(|prompt| prompt.command.to_lowercase() == name)
     }
 
-    /// `/server:prompt words`: the harness gives the prompt's text, sent then as typed
-    /// (`Call::McpPrompt`). The command stays in the input until then.
-    fn run_prompt(&mut self, name: &str) -> bool {
+    /// Fetch the prompt after its arguments have been confirmed.
+    fn run_prompt(&mut self, name: &str, args: &str) -> bool {
         let (Some(prompt), Some(task)) = (self.prompt_named(name), self.task.clone()) else {
             return false;
         };
@@ -10381,12 +10361,6 @@ impl App {
             self.flash(busy());
             return true;
         }
-        // The words as a message would send them: a long paste folded in the input counts
-        // whole, not by its placeholder.
-        let expanded = self.editor.expanded();
-        let args = dialog::slash_parts(expanded.trim_start())
-            .1
-            .unwrap_or_default();
         match prompt.params(&task, args) {
             Ok(params) => {
                 self.prompts_run += 1;
@@ -10532,53 +10506,6 @@ impl App {
         let mut picker = Picker::new(kind, tr!("Values", "Valeurs"), choices);
         picker.inline = true;
         self.dialog = Some(Dialog::Picker(picker));
-    }
-
-    fn run_value(&mut self, command: &str, value: &str) {
-        let Some(kind) = dialog::value_kind(command) else {
-            return;
-        };
-        let choices = self.value_choices(kind);
-        // Prefer an identifier over a display name shared by more than one choice.
-        let choice = choices
-            .iter()
-            .find(|choice| !choice.id.is_empty() && choice.id.eq_ignore_ascii_case(value))
-            .or_else(|| {
-                choices.iter().find(|choice| {
-                    !choice.id.is_empty() && choice.label.to_lowercase() == value.to_lowercase()
-                })
-            });
-        if let Some(choice) = choice {
-            self.editor.take();
-            self.pick_value(kind, choice.clone());
-        } else {
-            let valid = choices
-                .iter()
-                .filter(|choice| !choice.id.is_empty())
-                .map(|choice| choice.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.flash(if valid.is_empty() {
-                tr!(
-                    "no value available yet",
-                    "aucune valeur disponible pour le moment"
-                )
-                .into()
-            } else {
-                trf!(
-                    "Unknown value: {value}. Choose: {valid}",
-                    "Valeur inconnue : {value}. Choix : {valid}"
-                )
-            });
-        }
-    }
-
-    fn pick_value(&mut self, kind: PickerKind, choice: Choice) {
-        self.pick(kind, choice);
-        // A model named with an argument is already chosen. Its effort can be set separately.
-        if kind == PickerKind::Model {
-            self.dialog = None;
-        }
     }
 
     fn open_diff(&mut self, path: Option<String>) {
@@ -11073,6 +11000,7 @@ impl App {
         self.dialog = picker.map(Dialog::Picker);
         if action == Some(KeyAction::Submit) {
             match pending {
+                Confirmation::Command(id) => self.execute_slash(id),
                 Confirmation::Logout(target) => {
                     self.dialog = None;
                     if self.busy || self.halting || self.starting || self.signing_out {
@@ -12224,8 +12152,9 @@ impl App {
         };
         match super::export::Export::parse(args, task, folder) {
             Ok(export) => {
+                self.exports += 1;
                 self.call(
-                    Call::Export(export),
+                    Call::Export(self.exports, export),
                     "harness_transcript",
                     json!({ "taskId": task }),
                 );
@@ -12648,6 +12577,7 @@ impl App {
             },
             "resume" if self.busy => self.flash(busy()),
             "resume" => {
+                self.sessions_modal = false;
                 self.settings.resume = Some(Resume::Pick {
                     all: self.ssh_host().is_some(),
                 });
@@ -12759,7 +12689,7 @@ impl App {
                     "aucune tâche dans cette session"
                 )),
             },
-            "copy" => self.copy_answer(),
+            "copy" => self.copy_answer(false),
             "export" => {
                 self.export("");
             }
@@ -12790,6 +12720,26 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent, action: Option<KeyAction>) {
+        match self.dialog {
+            Some(Dialog::Arguments(_)) => return self.arguments_key(action, raw),
+            Some(Dialog::Find) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+                return self.find_key(key, ctrl);
+            }
+            Some(Dialog::LoadingSessions) => {
+                if action == Some(KeyAction::Cancel) {
+                    self.cancel_session_listing();
+                }
+                return;
+            }
+            Some(Dialog::Notice { .. }) => {
+                if matches!(action, Some(KeyAction::Cancel | KeyAction::Submit)) {
+                    self.dialog = None;
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(Dialog::Reader(reader)) = &mut self.dialog {
             match reader.key(action, raw) {
                 reader::Outcome::Stay => {}
@@ -12876,7 +12826,7 @@ impl App {
                             row.favorite = favorite;
                         }
                     } else {
-                        picker.choices = self.model_choices(true);
+                        picker.choices = self.model_choices(!picker.model_argument);
                     }
                     picker.selected = picker
                         .visible()
@@ -12972,16 +12922,19 @@ impl App {
                     return;
                 }
                 if chosen.is_none()
-                    && matches!(
-                        kind,
-                        PickerKind::Model
-                            | PickerKind::Endpoints
-                            | PickerKind::ReviewBase
-                            | PickerKind::ReviewCommit
-                    )
+                    && (!picker.filter.is_empty()
+                        || matches!(
+                            kind,
+                            PickerKind::Model
+                                | PickerKind::Endpoints
+                                | PickerKind::ReviewBase
+                                | PickerKind::ReviewCommit
+                        ))
                 {
                     return;
                 }
+                let title = picker.title;
+                let model_argument = picker.model_argument;
                 let back = picker.back.take();
                 self.dialog = None;
                 if let Some(choice) = chosen {
@@ -12990,7 +12943,18 @@ impl App {
                     } else {
                         back
                     };
-                    self.pick(kind, choice);
+                    if model_argument {
+                        self.set_model(choice.id);
+                    } else if matches!(
+                        kind,
+                        PickerKind::Config | PickerKind::Theme | PickerKind::Density
+                    ) {
+                        self.flash = None;
+                        self.pick(kind, choice);
+                        self.show_command_error(title);
+                    } else {
+                        self.pick(kind, choice);
+                    }
                     // A list the palette opened, or the one that follows it (a model's
                     // effort), leads back to the palette.
                     if let Some(Dialog::Picker(next)) = &mut self.dialog {
@@ -13015,18 +12979,8 @@ impl App {
             PickerKind::Command => {
                 if let Some(name) = choice.id.strip_prefix("custom:") {
                     self.run_custom(name, "");
-                } else if let Some(name) = choice.id.strip_prefix("mcp:") {
-                    // Its arguments are typed after it; one without a required one runs.
-                    let required = self
-                        .prompt_named(&name.to_lowercase())
-                        .is_some_and(|prompt| {
-                            prompt.arguments.iter().any(|(_, required)| *required)
-                        });
-                    self.editor.insert_str(&choice.label);
-                    match required {
-                        true => self.editor.insert(' '),
-                        false => self.submit(),
-                    }
+                } else if choice.id.starts_with("mcp:") {
+                    self.open_slash_choice(&choice);
                 } else {
                     self.command(&choice.id);
                 }
@@ -13459,8 +13413,10 @@ impl App {
             KeyCode::Enter if values => {
                 self.dialog = None;
                 if let Some(choice) = chosen {
-                    self.editor.take();
-                    self.pick_value(kind, choice);
+                    let line = self.editor.take();
+                    if let Some(command) = dialog::command_of(dialog::slash_parts(&line).0) {
+                        self.open_slash_command(command, &choice.id);
+                    }
                 } else {
                     self.submit();
                 }
@@ -13516,6 +13472,10 @@ impl App {
                     return self.submit();
                 }
                 match chosen {
+                    Some(choice) if kind == PickerKind::Command => {
+                        erase(self);
+                        self.open_slash_choice(&choice);
+                    }
                     Some(choice) => {
                         erase(self);
                         self.pick(kind, choice);
@@ -13992,6 +13952,8 @@ mod tests {
         let command = r#"/ajouter-dossier "../shared files""#;
         type_text(&mut app, command);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.extra_directories.is_empty());
+        confirm_arguments(&mut app, r#""../shared files""#);
         assert!(app.editor.is_empty());
         assert_eq!(app.extra_directories, ["../shared files"]);
         assert!(app.prepared.is_none());
@@ -14009,6 +13971,7 @@ mod tests {
         );
 
         send_text(&mut app, "/add-dir /another");
+        confirm_arguments(&mut app, "/another");
         let task = running(&mut app);
         let prepared_calls = calls_of(&app, "harness_prepare");
         assert_eq!(prepared_calls.len(), 1);
@@ -14049,7 +14012,8 @@ mod tests {
             app.extra_directories,
             ["/canonical/shared files", "/another"]
         );
-        assert!(app.editor.text().contains("/denied"));
+        dismiss_notice(&mut app, "avant le premier tour");
+        assert!(app.editor.is_empty());
         assert!(calls_of(&app, "harness_send").is_empty());
         app.editor.take();
         send_text(&mut app, "next");
@@ -14460,6 +14424,35 @@ mod tests {
             Ok(json!({ "connected": true, "borrowed": true })),
         );
         app
+    }
+
+    fn confirm_command(app: &mut App, id: &str) {
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Confirm {
+            action: Confirmation::Command(name), ..
+        }) if *name == id),
+            "expected confirmation for /{id}"
+        );
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    fn confirm_arguments(app: &mut App, expected: &str) {
+        let Some(Dialog::Arguments(form)) = &app.dialog else {
+            panic!("expected an editable command");
+        };
+        assert_eq!(form.input.text(), expected);
+        assert!(form.waiting.is_none());
+        assert!(app.editor.is_empty());
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    fn dismiss_notice(app: &mut App, expected: &str) {
+        let Some(Dialog::Notice { message, .. }) = &app.dialog else {
+            panic!("expected a notice containing {expected}");
+        };
+        assert!(message.contains(expected), "{message}");
+        press(app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
     }
 
     fn send_text(app: &mut App, text: &str) {
@@ -16762,7 +16755,9 @@ mod tests {
         }
         assert_eq!(calls_of(&app, "harness_provider_endpoint_add").len(), 2);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        app.run_value("engine", OPENAI_COMPATIBLE);
+        app.open_slash_command("engine", OPENAI_COMPATIBLE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, OPENAI_COMPATIBLE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(picker_of(&app).kind, PickerKind::Endpoints);
         listing(
             &mut app,
@@ -16933,6 +16928,9 @@ mod tests {
         app.settings.model = Some("previous-model".into());
         app.editor.set("/engine openrouter".into());
         app.sent.borrow_mut().clear();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, OPENROUTER);
+        assert!(calls_of(&app, "harness_model_catalog").is_empty());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.editor.text().is_empty());
         assert_eq!(picker_of(&app).kind, PickerKind::OpenRouterModels);
@@ -17776,7 +17774,7 @@ mod tests {
         let mut app = app();
         let task = running(&mut app);
         send_text(&mut app, "/supprimer");
-        assert!(app.flash_text().unwrap().contains("fin du tour"));
+        dismiss_notice(&mut app, "fin du tour");
         assert!(calls_of(&app, "harness_delete").is_empty());
 
         idle(&mut app, &task);
@@ -18178,7 +18176,9 @@ mod tests {
 
             pick_in_list(&mut app, "Default");
             assert!(app.settings.model.is_none());
-            app.run_value("model", "default");
+            app.open_slash_command("model", "default");
+            assert_eq!(picker_of(&app).chosen().unwrap().id, "default");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(app.settings.model.as_deref(), Some("default"));
 
             app.models[0]["description"] = json!("Recommended");
@@ -18624,8 +18624,7 @@ mod tests {
         app.settings.model = Some("plain".into());
         app.editor.set("/effort".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.dialog.is_none());
-        assert!(app.flash_text().unwrap().contains("effort"));
+        dismiss_notice(&mut app, "effort");
         // Another engine: its own models, its own default effort.
         app.settings.effort = Some("high".into());
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude", ""));
@@ -18807,6 +18806,7 @@ mod tests {
         assert_ne!(app.settings.chrome.vim, Some(true));
         type_text(&mut app, "/vim");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "vim");
         assert_eq!(app.settings.chrome.vim, Some(true));
         assert!(!app.vim_normal);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -18872,11 +18872,13 @@ mod tests {
         app.editor.set("/btw Which file?".to_owned());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(calls_of(&app, "harness_side_question").is_empty());
-        assert!(app.flash_text().unwrap().contains("questions à part"));
+        dismiss_notice(&mut app, "questions à part");
 
         app.status[support] = json!(1);
         type_text(&mut app, "/btw Which file?");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_side_question").is_empty());
+        confirm_arguments(&mut app, "Which file?");
         assert_eq!(
             calls_of(&app, "harness_side_question"),
             [json!({"taskId": task, "question": "Which file?"})]
@@ -18899,6 +18901,7 @@ mod tests {
 
         app.editor.set("/btw What changed?".to_owned());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, "What changed?");
         let current = app.status_reports;
         app.update(Msg::Reply(
             Call::SideQuestion(first, task.clone()),
@@ -18927,12 +18930,13 @@ mod tests {
     fn goal_commands_use_the_harness_and_ignore_an_earlier_state() {
         let mut app = app();
         send_text(&mut app, "/goal");
-        assert!(app.flash_text().unwrap().contains("runtime.goal"));
+        dismiss_notice(&mut app, "runtime.goal");
         assert!(calls_of(&app, "harness_start").is_empty());
         app.status = json!({ "goalProtocol": 1 });
         app.task = Some("desk-test".into());
         crate::i18n::with(Lang::En, || {
             send_text(&mut app, "/objectif compléter le test");
+            confirm_arguments(&mut app, "compléter le test");
             assert_eq!(
                 calls_of(&app, "harness_goal_set"),
                 [json!({
@@ -18952,6 +18956,7 @@ mod tests {
         ] {
             let stale = app.goal_asked;
             send_text(&mut app, &format!("/objectif {command}"));
+            confirm_arguments(&mut app, command);
             let calls = calls_of(&app, "harness_goal_control");
             assert_eq!(
                 calls.last(),
@@ -18969,6 +18974,7 @@ mod tests {
             assert_eq!(app.goal["status"], state);
         }
         send_text(&mut app, "/objectif");
+        confirm_arguments(&mut app, "");
         assert!(calls_of(&app, "harness_goal_get").len() >= 4);
         assert!(app.goal_summary().is_none());
     }
@@ -18981,6 +18987,7 @@ mod tests {
         assert!(app.halting);
         app.editor.set("/nouveau".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "new");
         type_text(&mut app, "bonjour");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
@@ -19970,6 +19977,8 @@ mod tests {
             };
             assert_eq!(kind, opened, "{typed}");
             if typed == "nouveau" {
+                assert!(app.task.is_some());
+                confirm_command(&mut app, "new");
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
@@ -20086,11 +20095,15 @@ mod tests {
         let export = |app: &mut App, line: &str, args: &str| {
             app.editor.set(line.into());
             press(app, KeyCode::Enter, KeyModifiers::NONE);
+            confirm_arguments(app, args);
             assert!(app.editor.is_empty());
             assert_eq!(app.sent.borrow().last().unwrap().0, "harness_transcript");
             let request =
                 super::super::export::Export::parse(args, "desk-export", dir.path()).unwrap();
-            app.update(Msg::Reply(Call::Export(request), Ok(entries.clone())));
+            app.update(Msg::Reply(
+                Call::Export(app.exports, request),
+                Ok(entries.clone()),
+            ));
         };
         export(&mut app, "/exporter", "");
         let path = dir.path().join("desk-export.md");
@@ -20099,7 +20112,10 @@ mod tests {
             assert!(markdown.contains(text), "{text}");
         }
         export(&mut app, "/export", "");
-        assert!(app.flash_text().unwrap().contains("--force"));
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Arguments(form)) if form.error.as_deref().is_some_and(|text| text.contains("--force")))
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), markdown);
         export(
             &mut app,
@@ -20165,6 +20181,7 @@ mod tests {
 
         type_text(&mut app, "/team:check one");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, "one");
         assert_eq!(app.editor.text(), "Check one");
         assert!(!app.busy);
         app.editor.take();
@@ -20214,6 +20231,7 @@ mod tests {
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.set("/check \"two words\" src".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, r#""two words" src"#);
         assert_eq!(
             app.editor.text(),
             "Check two words and src (\"two words\" src)."
@@ -21354,6 +21372,8 @@ mod tests {
             if !redo {
                 assert!(matches!(app.dialog, Some(Dialog::ConfirmUndo)));
                 press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            } else {
+                confirm_command(&mut app, "redo");
             }
             assert!(
                 calls_of(&app, method).is_empty(),
@@ -21398,6 +21418,7 @@ mod tests {
 
         type_text(&mut app, "/new");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "new");
         assert_eq!(
             calls_of(&app, "harness_close"),
             [json!({ "taskId": old_task })]
@@ -21405,6 +21426,7 @@ mod tests {
         app.task = Some("desk-next".into());
         type_text(&mut app, "/redo");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "redo");
         assert_eq!(
             calls_of(&app, "harness_redo_turn"),
             [json!({ "taskId": "desk-next" })]
@@ -21459,6 +21481,7 @@ mod tests {
         if !cfg!(windows) {
             app.editor.set("/docs:mine".into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            confirm_arguments(&mut app, "");
             assert_eq!(app.editor.text(), "File command");
             app.editor.take();
         }
@@ -21469,6 +21492,8 @@ mod tests {
         let typed = "/docs:review_code \"error handling\"";
         app.editor.set(typed.into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, r#""error handling""#);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE); // Still waiting, never send twice.
         assert_eq!(
             calls_of(&app, "harness_mcp_prompt"),
             [
@@ -21479,8 +21504,12 @@ mod tests {
         let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
         let usage = "Usage : /docs:review_code <topic> [style]";
         app.update(Msg::Reply(call, Err(usage.into())));
-        assert_eq!(app.flash_text(), Some(usage));
-        assert_eq!(app.editor.text(), typed);
+        let Some(Dialog::Arguments(form)) = &app.dialog else {
+            panic!("no prompt input")
+        };
+        assert_eq!(form.error.as_deref(), Some(usage));
+        assert_eq!(form.input.text(), r#""error handling""#);
+        assert!(form.waiting.is_none() && app.editor.is_empty());
         // Asked again: the text the harness gives is the message that goes, even a
         // command's name.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -21510,10 +21539,12 @@ mod tests {
         assert_ne!(app.editor.text(), app.editor.expanded());
         let folded = app.editor.text().to_owned();
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, &format!("\"{pasted}\""));
         let asked = calls_of(&app, "harness_mcp_prompt");
         assert_eq!(asked[0]["arguments"]["topic"], pasted);
         let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
         // The draft cleared and typed again, the same text: the late answer is not for it.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
         app.editor.set(folded.clone());
         let before = app.sent.borrow().len();
@@ -21535,8 +21566,11 @@ mod tests {
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.set("/docs:review_code parser".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, "parser");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.set("/docs:review_code parser".into());
         let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
-        // Its arguments edited, then the edit undone: the draft and its revision are back.
+        // The restored draft must still be safe from a late answer after undo.
         type_text(&mut app, "s");
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "/docs:review_code parser");
@@ -21730,7 +21764,7 @@ mod tests {
         assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
             if picker.chosen().is_some_and(|choice| choice.id == "custom:agents")));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.flash_text(), Some("nom intégré réservé"));
+        dismiss_notice(&mut app, "nom intégré réservé");
         assert!(app.editor.is_empty());
 
         type_text(&mut app, "/agents");
@@ -21758,10 +21792,7 @@ mod tests {
                 if picker.chosen().is_some_and(|choice| choice.id == format!("custom:{name}"))
                     && picker.choices.iter().all(|choice| choice.id != command)));
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(app
-                .flash_text()
-                .unwrap()
-                .contains("harness est trop ancien"));
+            dismiss_notice(&mut app, "harness est trop ancien");
             assert!(app.editor.is_empty());
             assert!(calls_of(&app, method).is_empty());
         }
@@ -21786,11 +21817,14 @@ mod tests {
     }
 
     #[test]
-    fn slash_values_apply_directly_and_complete_in_the_menu() {
+    fn slash_values_preselect_the_modal_choice_and_tab_completes_in_the_menu() {
         let mut app = app();
         with_models(&mut app);
         for line in ["/modele gpt-sol", "/effort high", "/engine codex"] {
             app.editor.set(line.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let expected = line.split_once(' ').unwrap().1;
+            assert_eq!(picker_of(&app).chosen().unwrap().id, expected);
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(app.editor.is_empty() && app.dialog.is_none(), "{line}");
         }
@@ -21798,8 +21832,12 @@ mod tests {
         app.editor.set("/model GPT-Luna".into());
         with_models(&mut app);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "gpt-luna");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
         app.editor.set("/effort medium".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "medium");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.effort.as_deref(), Some("medium"));
 
@@ -21807,15 +21845,30 @@ mod tests {
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "/model gpt-luna");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "gpt-luna");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
 
         type_text(&mut app, "/model missing");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "/model missing");
-        assert!(app.flash_text().unwrap().contains("gpt-sol"));
+        assert_eq!(picker_of(&app).filter, "missing");
+        assert!(picker_of(&app).chosen().is_none());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).filter, "missing");
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        assert!(picker_of(&app)
+            .visible()
+            .iter()
+            .any(|choice| choice.id == "gpt-sol"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
         i18n::with(Lang::En, || {
             app.editor.set("/lang fr".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(i18n::lang(), Lang::En);
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(i18n::lang(), Lang::Fr);
         });
@@ -21826,6 +21879,7 @@ mod tests {
         let mut app = app();
         app.editor.set("/quitter".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "quit");
         assert!(app.quit);
 
         let mut app = self::app();
@@ -21952,6 +22006,8 @@ mod tests {
                 let mut app = app();
                 app.editor.set(line.into());
                 press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(!app.quit);
+                confirm_command(&mut app, "quit");
                 assert!(app.quit, "{line}");
             }
             // In the palette too: the English hint, and the French name typed after `/`.
@@ -21966,6 +22022,8 @@ mod tests {
                 assert!(picker.choices.iter().any(|c| c.label == "/new"));
                 type_text(&mut app, typed);
                 press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(app.task.is_some());
+                confirm_command(&mut app, "new");
                 assert!(app.task.is_none(), "/{typed} closed nothing");
             }
             let mut app = app();
@@ -22494,9 +22552,11 @@ mod tests {
         // /plan can still return directly to the last build mode.
         app.editor.set("/plan".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "plan");
         assert_eq!(app.settings.mode, PLAN);
         app.editor.set("/plan".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "plan");
         assert_eq!(app.settings.mode, BYPASS);
         let (tx, _) = channel();
         let mut planned = App::new(
@@ -22723,6 +22783,7 @@ mod tests {
         );
         app.editor.set("/nouveau".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "new");
         assert_eq!(app.activity, Activity::default());
     }
 

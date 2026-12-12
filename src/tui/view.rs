@@ -138,30 +138,32 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
         viewer.set_palette(theme::current(), custom_theme);
     }
-    // Resuming is a screen of its own, as in Codex: nothing of a session behind it.
-    if let Some(Dialog::Picker(picker)) = &app.dialog {
-        if picker.kind == PickerKind::Session {
-            return sessions_screen(frame, area, app, picker);
+    // Only the CLI's startup picker replaces the whole screen.
+    if !app.sessions_modal {
+        match &app.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
+                return sessions_screen(frame, area, app, picker);
+            }
+            Some(Dialog::Rename {
+                picker: Some(picker),
+                input,
+                error,
+                ..
+            }) => {
+                sessions_screen(frame, area, app, picker);
+                line_input_box(
+                    frame,
+                    area,
+                    input,
+                    error.as_deref(),
+                    &app.keys,
+                    tr!("Rename session", "Renommer la session"),
+                    tr!("save", "enregistrer"),
+                );
+                return;
+            }
+            _ => {}
         }
-    }
-    if let Some(Dialog::Rename {
-        picker: Some(picker),
-        input,
-        error,
-        ..
-    }) = &app.dialog
-    {
-        sessions_screen(frame, area, app, picker);
-        line_input_box(
-            frame,
-            area,
-            input,
-            error.as_deref(),
-            &app.keys,
-            tr!("Rename session", "Renommer la session"),
-            tr!("save", "enregistrer"),
-        );
-        return;
     }
     let home_screen = app.home() && !app.finding();
     // The docked sidebar takes the whole height at the right; the rest is Grok's column,
@@ -208,7 +210,26 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.dialog {
         // A menu the message opened is drawn with the input, above it.
         Some(Dialog::Picker(picker)) if picker.inline => {}
-        // A quick list against the composer; a modal where the screen leaves it no room.
+        Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
+            sessions_modal(frame, area, app, picker);
+        }
+        Some(Dialog::LoadingSessions) => notice_box(
+            frame,
+            area,
+            dialog::command_title("resume"),
+            tr!("Loading sessions…", "Chargement des sessions…"),
+            &app.keys,
+        ),
+        Some(Dialog::Arguments(form)) => arguments_box(frame, area, form, &app.keys),
+        Some(Dialog::Notice { title, message }) => {
+            notice_box(frame, area, title, message, &app.keys)
+        }
+        Some(Dialog::Find) => {
+            if let Some(find) = &app.find {
+                find_modal(frame, area, find, &app.keys);
+            }
+        }
+        // Only the permission control on the composer's border has a quick list.
         Some(Dialog::Picker(picker)) => match INPUT_SLOT.get().filter(|_| against_composer(picker))
         {
             Some(slot) => {
@@ -236,15 +257,25 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer, &app.keys),
         Some(Dialog::ConfirmUndo) => confirm_undo_box(frame, area, &app.keys),
         Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
-        Some(Dialog::Rename { input, error, .. }) => line_input_box(
-            frame,
-            area,
+        Some(Dialog::Rename {
+            picker,
             input,
-            error.as_deref(),
-            &app.keys,
-            tr!("Rename session", "Renommer la session"),
-            tr!("save", "enregistrer"),
-        ),
+            error,
+            ..
+        }) => {
+            if let Some(picker) = picker {
+                sessions_modal(frame, area, app, picker);
+            }
+            line_input_box(
+                frame,
+                area,
+                input,
+                error.as_deref(),
+                &app.keys,
+                tr!("Rename session", "Renommer la session"),
+                tr!("save", "enregistrer"),
+            );
+        }
         Some(Dialog::DenialNote { input, error, .. }) => line_input_box(
             frame,
             area,
@@ -650,20 +681,9 @@ const MENU_ROWS: usize = 8;
 /// Rows a description of a menu wraps to at most, the last one ending with `…`.
 const MENU_HINT_ROWS: usize = 3;
 
-/// The lists that choose what the next turn runs with, opened by a command or a click on
-/// the toolbar: drawn as the menus of the message are, above the composer.
+/// Permission mode is a toolbar control. Every slash command opens a modal.
 fn quick(kind: PickerKind) -> bool {
-    matches!(
-        kind,
-        PickerKind::Engine
-            | PickerKind::Effort
-            | PickerKind::Speed
-            | PickerKind::Mode
-            | PickerKind::Lang
-            | PickerKind::Config
-            | PickerKind::Theme
-            | PickerKind::Density
-    )
+    kind == PickerKind::Mode
 }
 
 /// A row of a menu as wide as `room`, on `style`'s background to its end.
@@ -697,8 +717,8 @@ fn menu_rule(left: Vec<Span<'static>>, right: Vec<Span<'static>>, room: usize) -
 }
 
 /// A menu against the input, as Grok shows its own: the menus a character typed in the
-/// message opens (`/`, `$`, `@`) and the quick lists (engine, effort, speed, mode,
-/// language, theme). Above the input, as wide as it, between two rules, the number of
+/// message opens (`/`, `$`, `@`) and the permission toolbar. Above the input, as wide
+/// as it, between two rules, the number of
 /// matches at the right end of the first (`i/N` for files). Each entry is `  name   what it
 /// is` on the surface, the selected one `❯ name` in the selected style from its marker on;
 /// a long description wraps to three rows, then `…`. A list longer than its rows has a
@@ -2550,7 +2570,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     };
     let low = match &card {
         Some(lines) => lines.len() as u16 + 2,
-        None if finding => 3,
+        None if finding && !matches!(app.dialog, Some(Dialog::Find)) => 3,
         None => input_height(app, area.width),
     };
     // A blank row between the status line and the composer, so that neither touches.
@@ -2589,8 +2609,10 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
             frame.render_widget(Paragraph::new(lines), inner);
         }
         None => match &app.find {
-            Some(find) => find_box(frame, bottom, find),
-            None => input(frame, bottom, app),
+            Some(find) if !matches!(app.dialog, Some(Dialog::Find)) => {
+                find_box(frame, bottom, find)
+            }
+            _ => input(frame, bottom, app),
         },
     }
 }
@@ -2615,6 +2637,36 @@ fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
         .style(theme::on_canvas(TEXT));
     let inside = border.inner(area);
     frame.render_widget(border, area);
+    find_field(frame, inside, find);
+}
+
+fn find_modal(frame: &mut Frame, area: Rect, find: &Find, keys: &Keys) {
+    // Stay over the composer so the highlighted match remains visible.
+    let width = area.width.saturating_sub(4).min(84).max(area.width.min(12));
+    let height = area.height.min(5);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.bottom() - height,
+        width,
+        height,
+    );
+    let body = modal::open_over(frame, rect, dialog::command_title("find")).body;
+    let [field, hints] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
+    find_field(frame, field, find);
+    let actions = modal::bound(
+        keys,
+        &[
+            (KeyAction::Submit, tr!("next match", "résultat suivant")),
+            (KeyAction::Cancel, tr!("close", "fermer")),
+        ],
+    );
+    frame.render_widget(
+        Paragraph::new(modal::keys_row(&actions, usize::from(hints.width))),
+        hints,
+    );
+}
+
+fn find_field(frame: &mut Frame, inside: Rect, find: &Find) {
     if inside.height == 0 || inside.width < 5 {
         return;
     }
@@ -3421,8 +3473,21 @@ fn confirm_undo_box(frame: &mut Frame, area: Rect, keys: &Keys) {
     );
 }
 
-/// A list in a modal (the palette, and the lists it or a command opens that are not quick
-/// lists): `search:` and what is typed, a rule, then `◆ label        hint` rows, in
+/// Keep the cursor and the last characters visible as the filter grows.
+fn filter_tail(text: &str, room: usize) -> &str {
+    let mut start = text.len();
+    let mut left = room;
+    for (at, ch) in text.char_indices().rev() {
+        let Some(rest) = left.checked_sub(ch.width().unwrap_or(0)) else {
+            break;
+        };
+        left = rest;
+        start = at;
+    }
+    &text[start..]
+}
+
+/// A list in a modal: `search:` and what is typed, a rule, then `◆ label        hint` rows, in
 /// sections for the palette when nothing is typed, and the keys at the bottom.
 fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     let keys = &app.keys;
@@ -3455,8 +3520,6 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         }
         rows.push(Ok(at));
     }
-    let most = usize::from(area.height.saturating_sub(area.height / 5 + 7)).clamp(3, 22);
-    let shown = rows.len().clamp(1, most);
     let reason = match &picker.openrouter {
         Some(OpenRouterConnect::Retry { reason, .. }) => Some(reason.as_str()),
         _ if picker.kind == PickerKind::Model => app.models_error.as_deref(),
@@ -3471,31 +3534,41 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         .take(2)
         .map(|line| Line::styled(format!("  {line}"), theme::on_canvas(RED)))
         .collect();
+    let compact = area.height < 11;
+    let chrome = if compact { 4 } else { 7 };
+    let margin = if compact { 1 } else { area.height / 5 };
+    let most = area
+        .height
+        .saturating_sub(chrome + margin + message.len() as u16)
+        .clamp(1, 22);
+    let shown = rows.len().clamp(1, usize::from(most));
     let modal = modal::open(
         frame,
         area,
         84,
-        shown as u16 + 7 + message.len() as u16,
+        shown as u16 + chrome + message.len() as u16,
         picker.title,
     );
     let inner = modal.body;
     let room = usize::from(inner.width);
+    let search = tr!("search: ", "chercher : ");
+    let typed = filter_tail(&picker.filter, room.saturating_sub(width(search) + 3));
     let filter = match picker.filter.is_empty() {
         true if picker.kind == PickerKind::ReviewCustom => {
             Span::styled(tr!("instructions…", "consignes…"), theme::on_canvas(FAINT))
         }
         true => Span::styled("", theme::on_canvas(FAINT)),
-        false => Span::styled(picker.filter.clone(), theme::on_canvas(TEXT)),
+        false => Span::styled(typed, theme::on_canvas(TEXT)),
     };
-    let search = tr!("search: ", "chercher : ");
-    let mut lines = vec![
-        Line::default(),
-        Line::from(vec![
-            Span::styled(format!("  {search}"), theme::on_canvas(HINT)),
-            filter,
-        ]),
-        Line::default(),
-    ];
+    let search_line = Line::from(vec![
+        Span::styled(format!("  {search}"), theme::on_canvas(HINT)),
+        filter,
+    ]);
+    let mut lines = if compact {
+        vec![search_line]
+    } else {
+        vec![Line::default(), search_line, Line::default()]
+    };
     lines.extend(message);
     if visible.is_empty() && reason.is_none() {
         let empty = match (picker.choices.is_empty(), picker.empty) {
@@ -3534,12 +3607,17 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
             Ok(at) => (*at, visible[*at]),
         };
         let (at, choice) = choice;
-        let hint_room = if picker.kind == PickerKind::Mode {
+        let hint_room = if matches!(picker.kind, PickerKind::Mode | PickerKind::Config) {
             room.saturating_sub(width(&choice.label) + 7)
         } else {
             room / 2
         };
-        let hint = truncate(&choice.hint, hint_room);
+        let hint = if picker.kind == PickerKind::Config && width(&choice.hint) > hint_room {
+            let state = choice.hint.split(" · ").next().unwrap_or_default();
+            truncate(state, room / 2)
+        } else {
+            truncate(&choice.hint, hint_room)
+        };
         let label = truncate(&choice.label, room.saturating_sub(width(&hint) + 7));
         // Four columns between the hint and the frame, as Grok's.
         let gap = room.saturating_sub(width(&label) + width(&hint) + 6);
@@ -3605,6 +3683,7 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     let hints = modal::bound(keys, &hints);
     let hints = match picker.kind {
         PickerKind::ReviewCustom => hints,
+        _ if room < 50 => hints,
         _ => modal::with_nav(keys, tr!("nav", "naviguer"), hints),
     };
     let body = Rect {
@@ -3612,7 +3691,9 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         ..inner
     };
     frame.render_widget(Paragraph::new(lines), body);
-    modal::rule(frame, &modal, inner.y + 2);
+    if !compact {
+        modal::rule(frame, &modal, inner.y + 2);
+    }
     frame.render_widget(
         Paragraph::new(modal::keys_row(&hints, room)),
         Rect {
@@ -3621,10 +3702,12 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
             ..inner
         },
     );
-    frame.set_cursor_position(Position::new(
-        inner.x + 2 + (width(search) + width(&picker.filter)) as u16,
-        inner.y + 1,
-    ));
+    if room > width(search) + 2 && inner.height > 0 {
+        frame.set_cursor_position(Position::new(
+            inner.x + 2 + (width(search) + width(typed)) as u16,
+            inner.y + u16::from(!compact),
+        ));
+    }
 }
 
 /// `label` among `options`, the chosen one marked.
@@ -3642,10 +3725,29 @@ fn options(label: &str, choices: &[&str], chosen: usize) -> Vec<Span<'static>> {
 
 /// The whole terminal for `orcli resume`: the filters, what is typed, the sessions with
 /// how long ago they ran, and the keys.
+fn sessions_modal(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
+    let title = if picker.session_tree {
+        tr!(
+            "Resume a session · Fork tree",
+            "Reprendre une session · Arbre des bifurcations"
+        )
+    } else {
+        picker.title
+    };
+    let body = overlay(
+        frame,
+        area,
+        120,
+        area.height.saturating_sub(area.height / 6),
+        title,
+    );
+    sessions_screen(frame, body, app, picker);
+}
+
 fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let can_archive = app.daemon_session_metadata();
     let [head, list, foot] = Layout::vertical([
-        Constraint::Length(5),
+        Constraint::Length(if app.sessions_modal { 3 } else { 5 }),
         Constraint::Min(1),
         Constraint::Length(3),
     ])
@@ -3698,7 +3800,8 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             Line::from(filters),
             Line::default(),
             Line::from(vec![Span::styled("› ", theme::fg(TEXT)), typed]),
-        ]),
+        ])
+        .scroll((if app.sessions_modal { 2 } else { 0 }, 0)),
         Rect {
             x: head.x + 1,
             width: head.width.saturating_sub(2),
@@ -3706,8 +3809,10 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         },
     );
     frame.set_cursor_position(Position::new(
-        head.x + 3 + width(&picker.filter) as u16,
-        head.y + 4,
+        (head.x + 3)
+            .saturating_add(width(&picker.filter) as u16)
+            .min(head.right().saturating_sub(1)),
+        head.bottom().saturating_sub(1),
     ));
 
     let visible = picker.visible();
@@ -3942,8 +4047,101 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     );
 }
 
-/// A sign-in to a provider: its page in the browser and the code it may give, or the
-/// API key to paste, never shown.
+fn notice_box(frame: &mut Frame, area: Rect, title: &str, message: &str, keys: &Keys) {
+    let room = usize::from(area.width.saturating_sub(8).clamp(1, 62));
+    let lines: Vec<_> = wrap(message, room)
+        .into_iter()
+        .map(|line| Line::styled(line, theme::on_canvas(TEXT)))
+        .collect();
+    let body = overlay(
+        frame,
+        area,
+        66,
+        (lines.len() + 4).min(usize::from(area.height)) as u16,
+        title,
+    );
+    let [message, hints] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
+    frame.render_widget(Paragraph::new(lines), message);
+    let actions = modal::bound(keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
+    frame.render_widget(
+        Paragraph::new(modal::keys_row(&actions, usize::from(body.width))),
+        hints,
+    );
+}
+
+fn arguments_box(frame: &mut Frame, area: Rect, form: &dialog::Arguments, keys: &Keys) {
+    let command = form.command.as_str();
+    let input = &form.input;
+    let hint = if form.waiting.is_some() {
+        tr!("Waiting for the harness…", "En attente du harness…")
+    } else {
+        form.error.as_deref().unwrap_or(&form.hint)
+    };
+    let error = form.error.is_some();
+    let name = command
+        .strip_prefix("custom:")
+        .or_else(|| command.strip_prefix("mcp:"))
+        .unwrap_or(command);
+    let title = format!("/{name}");
+    let room = usize::from(area.width.saturating_sub(8).clamp(1, 76));
+    let help: Vec<_> = wrap(hint, room)
+        .into_iter()
+        .take(3)
+        .map(|line| Line::styled(line, theme::on_canvas(if error { RED } else { HINT })))
+        .collect();
+    let (rows, (row, column)) = input.layout(room.saturating_sub(2).max(1));
+    let height = rows.len().clamp(1, 4) + help.len() + 5;
+    let body = overlay(frame, area, 80, height as u16, &title);
+    let [text, help_area, hints] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(help.len() as u16 + 1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    let first = (row + 1).saturating_sub(usize::from(text.height));
+    let lines: Vec<_> = rows
+        .into_iter()
+        .enumerate()
+        .skip(first)
+        .map(|(index, line)| {
+            let marker = if index == 0 { "› " } else { "  " };
+            Line::styled(format!("{marker}{line}"), theme::on_canvas(TEXT))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), text);
+    frame.render_widget(Paragraph::new(help), help_area);
+    let submit = match command {
+        "btw" => tr!("ask", "demander"),
+        "add-dir" => tr!("add", "ajouter"),
+        "export" => tr!("export", "exporter"),
+        _ if command.starts_with("custom:") => tr!("insert draft", "insérer le brouillon"),
+        _ if command.starts_with("mcp:") => tr!("send", "envoyer"),
+        _ => tr!("confirm", "confirmer"),
+    };
+    let actions = if form.waiting.is_some() {
+        modal::bound(keys, &[(KeyAction::Cancel, tr!("close", "fermer"))])
+    } else {
+        modal::bound(
+            keys,
+            &[
+                (KeyAction::Submit, submit),
+                (KeyAction::Cancel, tr!("cancel", "annuler")),
+            ],
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(modal::keys_row(&actions, usize::from(body.width))),
+        hints,
+    );
+    if form.waiting.is_none() && text.height > 0 && text.width > 2 {
+        frame.set_cursor_position(Position::new(
+            (text.x + 2 + column as u16).min(text.right() - 1),
+            text.y + (row - first) as u16,
+        ));
+    }
+}
+
 fn confirm_box(frame: &mut Frame, area: Rect, title: &str, message: &str, keys: &Keys) {
     let room = usize::from(area.width.saturating_sub(4).min(66).saturating_sub(4));
     let mut lines: Vec<_> = wrap(message, room)
