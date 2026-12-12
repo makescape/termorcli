@@ -82,7 +82,11 @@ if [ -z "$home" ]; then
     if [ "$system" = Darwin ]; then
         home="$HOME/Library/Application Support/orcli"
     else
-        home="${XDG_DATA_HOME:-$HOME/.local/share}/orcli"
+        if [[ ${XDG_DATA_HOME:-} == /* ]]; then
+            home="$XDG_DATA_HOME/orcli"
+        else
+            home="$HOME/.local/share/orcli"
+        fi
     fi
 fi
 command -v cargo >/dev/null 2>&1 || fail "$(t "cargo not found: install Rust (https://rustup.rs), then run this script again" "cargo est introuvable : installe Rust (https://rustup.rs) puis relance ce script")"

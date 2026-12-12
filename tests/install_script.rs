@@ -184,6 +184,27 @@ fn uninstall_keeps_data_by_default_and_only_removes_its_own_link() {
     assert!(other.is_file());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_relative_xdg_data_home_never_targets_the_current_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("relative/orcli/bin/orcli");
+    let installed = dir.path().join(".local/share/orcli/bin/orcli");
+    executable(&local, "#!/bin/sh\nexit 0\n");
+    executable(&installed, "#!/bin/sh\nexit 0\n");
+    let output = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall.sh"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_DATA_HOME", "relative")
+        .env_remove("ORCLI_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(local.exists());
+    assert!(!installed.exists());
+}
+
 /// A orcli checkout with its script, an empty home and a orcharness checkout, as
 /// `(root, home, checkout)` under `dir`, and the `cargo` the script will find.
 fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {

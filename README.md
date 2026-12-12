@@ -84,7 +84,7 @@ that project. Re-register shell completions with `orcli completions <shell>`.
 ```
 
 `<home>` is `%LOCALAPPDATA%\orcli` on Windows, `~/Library/Application Support/orcli` on macOS,
-`$XDG_DATA_HOME/orcli` or `~/.local/share/orcli` on Linux.
+`$XDG_DATA_HOME/orcli` for an absolute XDG path or `~/.local/share/orcli` otherwise on Linux.
 
 What you edit by hand lives apart, in `~/.orcli` on every system (`%USERPROFILE%\.orcli` on
 Windows), as Claude Code has `~/.claude`:

@@ -45,7 +45,11 @@ if [ -z "$home" ]; then
     if [ "$(uname -s)" = Darwin ]; then
         home="$HOME/Library/Application Support/orcli"
     else
-        home="${XDG_DATA_HOME:-$HOME/.local/share}/orcli"
+        if [[ ${XDG_DATA_HOME:-} == /* ]]; then
+            home="$XDG_DATA_HOME/orcli"
+        else
+            home="$HOME/.local/share/orcli"
+        fi
     fi
 fi
 [ -d "$home" ] || fail "$(t "no installation in $home" "aucune installation dans $home")"

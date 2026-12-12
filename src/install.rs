@@ -218,6 +218,7 @@ pub fn home() -> Result<PathBuf, String> {
     } else {
         var("XDG_DATA_HOME")
             .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
             .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     };
     base.map(|base| base.join("orcli")).ok_or_else(|| {

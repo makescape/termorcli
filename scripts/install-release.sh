@@ -48,7 +48,13 @@ esac
     [ -n "${HOME:-}" ] || fail "$(t "HOME is not set: give --home <folder>" "HOME n'est pas défini : donne --home <dossier>")"
     case "$target" in
         aarch64-apple-darwin) home="$HOME/Library/Application Support/orcli" ;;
-        *) home="${XDG_DATA_HOME:-$HOME/.local/share}/orcli" ;;
+        *)
+            if [[ ${XDG_DATA_HOME:-} == /* ]]; then
+                home="$XDG_DATA_HOME/orcli"
+            else
+                home="$HOME/.local/share/orcli"
+            fi
+            ;;
     esac
 }
 command -v curl >/dev/null 2>&1 || fail "$(t "curl not found" "curl est introuvable")"
