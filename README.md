@@ -316,7 +316,10 @@ descriptions are translated, and a French name typed whole (`/nouveau`, `/repren
 to open a local browser or **Another device** to display a link and a one-time code
 (`ctrl+y` copies the code). The daemon advertises the available choices. Older daemons
 use their platform default. Claude Code opens its own sign-in page and accepts a pasted
-code. API providers use a masked key field. OpenCode opens a terminal.
+code. Kernel can use an existing Grok CLI subscription with `orcli --engine grok`.
+Choose **Another device** to connect a separate Grok account with a one-time
+code. A failed renewal asks you to sign in again. API providers use a masked
+key field. OpenCode opens a terminal.
 
 `/logout` (`/deconnexion`) lists managed connections while the session is idle.
 Check the selected account or key and press Enter to confirm, or Esc to cancel.
