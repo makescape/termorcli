@@ -1380,7 +1380,7 @@ impl App {
             self.call(
                 Call::Activity(task.clone()),
                 "harness_journal",
-                activity::params(task),
+                activity::params(task, self.settings.engine.as_deref()),
             );
         }
     }
@@ -2567,6 +2567,12 @@ impl App {
                 self.custom_instance = Some(id);
             }
             self.settings.engine = Some(driver);
+            // A restored task can deliver the journal before the instance list.
+            // Resolve its usage now and include the driver's own context events.
+            if self.task.is_some() {
+                self.activity_read();
+                self.read_activity();
+            }
         }
     }
 
@@ -4643,7 +4649,12 @@ impl App {
     /// The live activity changed, or was read: the footer of the turn that just ended
     /// says what it cost.
     fn activity_read(&mut self) {
-        self.activity = Activity::from_events(&self.activity_events, self.context_after);
+        self.activity = Activity::from_events(
+            &self.activity_events,
+            self.context_after,
+            self.settings.engine.as_deref(),
+            &self.models,
+        );
         if let Some(model) = self.running_claude_model() {
             self.transcript.update_turn_model(claude_model_name(model));
         }
@@ -4859,6 +4870,7 @@ impl App {
         self.context_after = self.latest_activity_seq();
         self.activity.tokens = None;
         self.activity.window = None;
+        self.activity.catalog_window = false;
     }
 
     fn set_model(&mut self, model: String) {
@@ -6987,6 +6999,15 @@ impl App {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
                 self.models_answered = true;
+                if self.activity.tokens.is_some()
+                    && (self.activity.window.is_none() || self.activity.catalog_window)
+                    && matches!(
+                        self.settings.engine.as_deref(),
+                        Some("grok" | "openrouter" | "openai-compatible")
+                    )
+                {
+                    self.activity_read();
+                }
                 self.refresh_model_picker();
                 // The name shown next time, before the list comes.
                 self.remember_choice();
@@ -22738,6 +22759,79 @@ mod tests {
             Ok(json!({ "files": [{ "status": "A", "path": "b.rs", "add": 2, "del": 0 }] })),
         ));
         assert_eq!(app.changes.len(), 1);
+    }
+
+    #[test]
+    fn a_grok_cli_instance_may_resolve_after_its_usage_arrives() {
+        let mut app = app();
+        app.settings.engine = Some("grok-cli".into());
+        app.task = Some("desk-context".into());
+        app.activity_events = vec![
+            json!({"seq":315, "turn":2,"kind":"budget.usage","payload":{
+                "engine":"orcharness-grok","added":{"tokens":7038},"models":[{"model":"grok-4.7-build-fast"}]}}),
+            json!({"seq":316, "turn":2,"kind":"engine.grok.usage","payload":{"usage":{"totalTokens":7038}}}),
+        ];
+        app.activity_read();
+        assert_eq!(app.activity.window, None);
+        app.listing = Some(Ok(()));
+        app.instances = vec![json!({"id":"grok-cli","driver":"grok"})];
+        app.settle_engine();
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([
+                {"id":"grok-4.7-build-fast","contextWindow":256000}
+            ])),
+        ));
+        assert_eq!(
+            (app.activity.tokens, app.activity.window),
+            (Some(7038), Some(256000))
+        );
+    }
+
+    #[test]
+    fn resumed_grok_context_waits_for_the_exact_catalog_entry_and_forgets_it_on_switch() {
+        let mut app = app();
+        app.settings.engine = Some("grok".into());
+        app.task = Some("desk-context".into());
+        let model = "grok-4.7-build-fast";
+        app.settings.model = Some(model.into());
+        let journal = json!([
+            {"seq":4,"turn":2,"kind":"engine.grok.usage","payload":{"usage":{"totalTokens":7038,"inputTokens":7003}}},
+            {"seq":3,"turn":2,"kind":"budget.usage","payload":{"engine":"orcharness-grok","tokens":99999,
+                "added":{"tokens":7038},"models":[{"model":model}]}},
+            {"seq":2,"kind":"task.engine_changed","payload":{"to":"grok"}},
+            {"seq":1,"kind":"engine.codex.usage","payload":{"tokenUsage":{
+                "last":{"totalTokens":12547},"modelContextWindow":258400}}}
+        ]);
+        app.update(Msg::Reply(
+            Call::Activity("desk-context".into()),
+            Ok(journal),
+        ));
+        assert_eq!(
+            (app.activity.tokens, app.activity.window),
+            (Some(7038), None)
+        );
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([
+                {"id":"grok-4.7", "contextWindow":500000}
+            ])),
+        ));
+        assert_eq!(app.activity.window, None);
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([
+                {"id":"grok-4.7", "contextWindow":500000},
+                {"id":model, "contextWindow":256000}
+            ])),
+        ));
+        assert_eq!(
+            (app.activity.window, app.activity.percent()),
+            (Some(256000), Some(3))
+        );
+        app.set_model("grok-4.7".to_owned());
+        app.activity_read();
+        assert_eq!((app.activity.tokens, app.activity.window), (None, None));
     }
 
     #[test]

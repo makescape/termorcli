@@ -2082,17 +2082,20 @@ fn stop_label() -> &'static str {
     tr!("[stop]", "[arrêt]")
 }
 
-fn remaining_context(used: u64) -> (u64, Color, String) {
+fn remaining_context(used: u64, catalog_window: bool) -> (u64, Color, String) {
     let color = match used {
         90.. => RED,
         70.. => YELLOW,
         _ => GREEN,
     };
     let left = 100_u64.saturating_sub(used);
-    let label = match left {
+    let mut label = match left {
         1 => tr!("1% left", "1 % restant").to_owned(),
         _ => trf!("{left}% left", "{left} % restants"),
     };
+    if catalog_window {
+        label.insert(0, '≈');
+    }
     (left, color, label)
 }
 
@@ -2102,7 +2105,7 @@ fn context_label(
     separator: &str,
     room: usize,
 ) -> Option<[Span<'static>; 2]> {
-    let (_, color, remaining) = remaining_context(activity.percent()?);
+    let (_, color, remaining) = remaining_context(activity.percent()?, activity.catalog_window);
     let available = room.checked_sub(width(separator) + 1 + width(&remaining))?;
     let label = [tr!("Context", "Contexte"), "Ctx"]
         .into_iter()
@@ -2884,7 +2887,7 @@ fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
     let mut lines = vec![Line::styled(title, theme::bold(TEXT))];
     if let (Some(tokens), Some(window), Some(used)) = (known.tokens, known.window, known.percent())
     {
-        let (left, color, remaining) = remaining_context(used);
+        let (left, color, remaining) = remaining_context(used, known.catalog_window);
         let title_room = room.saturating_sub(width(&remaining));
         if title_room > width(title) {
             lines[0] = Line::from(vec![
@@ -2904,10 +2907,12 @@ fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
         });
     } else {
         lines.push(match known.tokens {
-            Some(tokens) => value(
-                activity::count(tokens),
-                tr!(" tokens", " jetons").to_owned(),
-            ),
+            Some(tokens) => {
+                let count = activity::count(tokens);
+                let unit = tr!(" tokens · limit unknown", " jetons · limite inconnue");
+                let unit = truncate(unit, room.saturating_sub(width(&count)));
+                value(count, unit)
+            }
             None => Line::styled("…", theme::fg(HINT)),
         });
     }
