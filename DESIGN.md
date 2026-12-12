@@ -816,11 +816,20 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `<engine> is waiting for the model`. Before these words, a bar of those three steps, four cells
   each: `━` `TEXT` for the steps done, a light (bold `STRONG`) running along the current one, `─`
   `FAINT` for the steps to come. How to interrupt is in the footer.
-- **Configurable status line**: `status_line` lists the items in display order:
+- **Context on the status line**: by default, both at idle and during a turn, show
+  `Context 64k / 256k · 75% left` (French `Contexte 64 k / 256 k · 75 % restants`) after
+  the current activity. The counts are tokens used and window size. The remaining
+  percentage is bold `STRONG`, `YELLOW` from 70% used and `RED` from 90% used, with
+  a floor of 0% left. Use the latest measurement for this session and model. Omit
+  the item until both counts are known and the window is positive. Keep the controls
+  on the right. If space is short, use `Context 75% left` (`Contexte 75 % restants`),
+  then omit the whole item, including its separator.
+- **Configurable status line**: a nonempty `status_line` replaces the default items in display order:
   `engine`, `model`, `effort`, `mode`, `context`, `cost`, `branch`, `folder`,
   `quota` and `clock`. They follow the current turn state and notices, and use
   the remaining space before the controls. Unknown values are left out. An empty
-  list keeps the default display. The clock uses local time.
+  list keeps the default display. Leave `context` out of a nonempty list to hide it.
+  The clock uses local time.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │
   ↑:edit`). The status line of a

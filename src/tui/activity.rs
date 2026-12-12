@@ -5,13 +5,16 @@
 use serde_json::{json, Value};
 
 /// The kinds of journal events the activity is read from.
-pub const KINDS: [&str; 8] = [
+pub const KINDS: [&str; 11] = [
     "budget.usage",
     "engine.codex.usage",
     "engine.claude.usage",
     "engine.claude.init",
     "engine.claude.model_ran",
     "task.engine_changed",
+    "runtime.compacted",
+    "engine.claude.compacted",
+    "engine.codex.compacted",
     "turn.started",
     "tool.requested",
 ];
@@ -54,6 +57,46 @@ pub fn params(task: &str) -> Value {
     json!({ "taskId": task, "kinds": KINDS, "limit": LIMIT })
 }
 
+/// Newest first. A provider reports usage before the matching budget entry, so
+/// never pair its window with an older request or a different provider's count.
+fn context_counts(events: &[&Value], after: u64) -> (Option<u64>, Option<u64>) {
+    let mut added = None;
+    for event in events {
+        if event["seq"].as_u64().is_some_and(|seq| seq <= after) {
+            break;
+        }
+        let payload = &event["payload"];
+        match event["kind"].as_str().unwrap_or_default() {
+            "task.engine_changed"
+            | "runtime.compacted"
+            | "engine.claude.compacted"
+            | "engine.codex.compacted"
+            | "engine.claude.init"
+            | "engine.claude.model_ran" => break,
+            "budget.usage" if added.is_none() => added = Some(&payload["added"]["tokens"]),
+            "engine.codex.usage" => {
+                let usage = &payload["tokenUsage"];
+                let tokens = usage["last"]["totalTokens"]
+                    .as_u64()
+                    .or_else(|| added?.as_u64());
+                return (tokens, usage["modelContextWindow"].as_u64());
+            }
+            "engine.claude.usage" => {
+                let window = payload["modelUsage"].as_object().and_then(|models| {
+                    let mut windows = models
+                        .values()
+                        .filter_map(|model| model["contextWindow"].as_u64());
+                    let first = windows.next()?;
+                    windows.all(|other| other == first).then_some(first)
+                });
+                return (added.and_then(Value::as_u64), window);
+            }
+            _ => {}
+        }
+    }
+    (added.and_then(Value::as_u64), None)
+}
+
 impl Activity {
     /// The activity of a task from its journal events, in whatever order they come.
     ///
@@ -64,29 +107,16 @@ impl Activity {
     /// - cost: the task's running total of the last `budget.usage` (`usd`).
     /// - tools: every `tool.requested` journaled under the task.
     pub fn read(events: &Value) -> Self {
-        let mut events: Vec<&Value> = events.as_array().into_iter().flatten().collect();
+        Self::from_events(events.as_array().map_or(&[], Vec::as_slice), 0)
+    }
+
+    pub(super) fn from_events(events: &[Value], context_after: u64) -> Self {
+        let mut events: Vec<_> = events.iter().collect();
         // Newest first, whatever order the journal answered in.
         events.sort_by_key(|event| std::cmp::Reverse(event["seq"].as_u64().unwrap_or(0)));
         let last = |kind: &str| events.iter().find(|event| event["kind"] == kind).copied();
         let budget = last("budget.usage").map(|event| &event["payload"]);
-        let codex = last("engine.codex.usage").map(|event| &event["payload"]["tokenUsage"]);
-        let claude = last("engine.claude.usage").map(|event| &event["payload"]);
-        let tokens = codex
-            .and_then(|usage| usage["last"]["totalTokens"].as_u64())
-            .or_else(|| budget.and_then(|budget| budget["added"]["tokens"].as_u64()));
-        let window = codex
-            .and_then(|usage| usage["modelContextWindow"].as_u64())
-            .or_else(|| {
-                claude.and_then(|claude| {
-                    let mut windows = claude["modelUsage"]
-                        .as_object()?
-                        .values()
-                        .filter_map(|model| model["contextWindow"].as_u64());
-                    let window = windows.next()?;
-                    windows.all(|other| other == window).then_some(window)
-                })
-            })
-            .filter(|window| *window > 0);
+        let (tokens, window) = context_counts(&events, context_after);
         let usd = budget.and_then(|budget| budget["usd"].as_f64());
         let tools = events
             .iter()
@@ -126,7 +156,7 @@ impl Activity {
             });
         Self {
             tokens,
-            window,
+            window: window.filter(|window| *window > 0),
             usd,
             tools: Some(tools),
             claude_init,
@@ -140,7 +170,10 @@ impl Activity {
     /// The share of the context window used, rounded, in percent.
     pub fn percent(&self) -> Option<u64> {
         let (tokens, window) = (self.tokens?, self.window?);
-        Some((tokens * 100 + window / 2) / window)
+        tokens
+            .checked_mul(100)?
+            .checked_add(window / 2)?
+            .checked_div(window)
     }
 }
 
@@ -276,6 +309,27 @@ mod tests {
             Some("claude-current")
         );
         assert!(KINDS.contains(&"engine.claude.model_ran"));
+    }
+
+    #[test]
+    fn status_context_never_combines_usage_across_an_engine_or_model_change() {
+        let history = json!([
+            {"seq":1, "kind":"engine.codex.usage", "payload":{"tokenUsage":{
+                "last":{"totalTokens":64000}, "modelContextWindow":256000}}},
+            {"seq":2, "kind":"budget.usage", "payload":{"added":{"tokens":64000}, "usd":1.5}},
+            {"seq":3, "kind":"task.engine_changed", "payload":{"to":"claude"}},
+            {"seq":4, "kind":"engine.claude.init", "payload":{"model":"first"}},
+            {"seq":5, "kind":"engine.claude.usage", "payload":{"modelUsage":{"first":{"contextWindow":200000}}}},
+            {"seq":6, "kind":"budget.usage", "payload":{"added":{"tokens":20000}, "usd":2.0}},
+            {"seq":7, "kind":"engine.claude.init", "payload":{"model":"second"}}
+        ]);
+        let at = |count: usize| Activity::read(&json!(&history.as_array().unwrap()[..count]));
+        assert_eq!(at(3).percent(), None);
+        assert_eq!(at(5).percent(), None);
+        assert_eq!(at(5).usd, Some(1.5));
+        assert_eq!(at(6).percent(), Some(10));
+        assert_eq!(at(7).percent(), None);
+        assert_eq!(at(7).usd, Some(2.0));
     }
 
     #[test]

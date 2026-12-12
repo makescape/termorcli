@@ -2050,6 +2050,40 @@ fn stop_label() -> &'static str {
     tr!("[stop]", "[arrêt]")
 }
 
+fn context_color(used: u64) -> Color {
+    match used {
+        90.. => RED,
+        70.. => YELLOW,
+        _ => STRONG,
+    }
+}
+
+/// Keep the percentage and its meaning together, even beside a long action.
+fn status_context(
+    activity: &activity::Activity,
+    separator: &str,
+    room: usize,
+) -> Option<[Span<'static>; 2]> {
+    let used = activity.percent()?;
+    let left = 100_u64.saturating_sub(used);
+    let remaining = trf!("{left}% left", "{left} % restants");
+    let label = tr!("Context", "Contexte");
+    let mut prefix = format!("{separator}{label} ");
+    let available = room.checked_sub(width(&prefix) + width(&remaining))?;
+    let counts = format!(
+        "{} / {} · ",
+        short_count(activity.tokens?),
+        short_count(activity.window?)
+    );
+    if width(&counts) <= available {
+        prefix.push_str(&counts);
+    }
+    Some([
+        Span::styled(prefix, theme::fg(TEXT)),
+        Span::styled(remaining, theme::bold(context_color(used))),
+    ])
+}
+
 /// The status line's left side within `room` columns, its spinner a column in, as Grok's.
 /// `sidebar`: the side panel is shown,
 /// and says the engine's rate limit; without it, the status line says it while nothing
@@ -2057,9 +2091,13 @@ fn stop_label() -> &'static str {
 fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
     use super::chrome::StatusItem::*;
     let mut line = turn_status_line(app, sidebar, room);
-    let Some(items) = &app.settings.chrome.status_line else {
-        return line;
-    };
+    let items = app
+        .settings
+        .chrome
+        .status_line
+        .as_deref()
+        .filter(|items| !items.is_empty())
+        .unwrap_or(&[Context]);
     let folder = app
         .worktree
         .as_ref()
@@ -2070,15 +2108,19 @@ fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
         if used + 2 >= room {
             break;
         }
+        let separator = if used == 0 { " " } else { " · " };
         let value = match item {
             Engine => Some(app.engine_name()),
             Model => Some(session_model_name(app)),
             Effort => app.effort_name(),
             Mode => Some(app.settings.mode.clone()),
-            Context => app
-                .activity
-                .percent()
-                .map(|value| trf!("context {value}%", "contexte {value} %")),
+            Context => {
+                if let Some(spans) = status_context(&app.activity, separator, room - used) {
+                    used += spans.iter().map(Span::width).sum::<usize>();
+                    line.spans.extend(spans);
+                }
+                continue;
+            }
             Cost => app.activity.usd.map(activity::dollars),
             Branch => {
                 if app.ssh_host().is_none() {
@@ -2099,7 +2141,6 @@ fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
         let Some(value) = value.filter(|value| !value.is_empty() && value != "…") else {
             continue;
         };
-        let separator = if used == 0 { " " } else { " · " };
         let value = super::chrome::safe_text(&value);
         let text = truncate(&format!("{separator}{value}"), room - used);
         used += width(&text);
@@ -2383,11 +2424,7 @@ fn top_row(
     }
     let mut right: Vec<Span> = Vec::new();
     if let Some(tokens) = app.activity.tokens {
-        let color = match app.activity.percent() {
-            Some(90..) => RED,
-            Some(70..) => YELLOW,
-            _ => STRONG,
-        };
+        let color = context_color(app.activity.percent().unwrap_or(0));
         let context = match app.activity.window {
             Some(window) => format!("{} / {}", short_count(tokens), short_count(window)),
             None => short_count(tokens),
@@ -2791,12 +2828,7 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
         ])
     };
     let percent = known.percent().unwrap_or(0);
-    // A window filling up: yellow from 70 %, red from 90 %.
-    let percent_color = match percent {
-        90.. => RED,
-        70.. => YELLOW,
-        _ => STRONG,
-    };
+    let percent_color = context_color(percent);
     let percent = match i18n::lang() {
         i18n::Lang::En => format!("{percent}%"),
         i18n::Lang::Fr => format!("{percent} %"),

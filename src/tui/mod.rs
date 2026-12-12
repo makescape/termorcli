@@ -1859,8 +1859,19 @@ mod tests {
         app.activity.window = Some(100);
         app.activity.usd = Some(1.25);
         let default = screen(&mut app, 160, 45);
+        assert_eq!(
+            default
+                .iter()
+                .filter(|row| row.contains("Contexte 25 / 100 · 75 % restants"))
+                .count(),
+            1
+        );
         app.settings.chrome.status_line = Some(Vec::new());
         assert_eq!(screen(&mut app, 160, 45), default);
+        app.settings.chrome.status_line = Some(vec![Mode]);
+        let hidden = screen(&mut app, 160, 45);
+        assert!(!has(&hidden, "restants"));
+        assert!(has(&hidden, "25 / 100 │ [Panneau]"));
 
         app.settings.chrome.status_line = Some(vec![Mode, Folder, Context, Cost, Quota, Clock]);
         app.quotas = json!({ "windows": [
@@ -1868,9 +1879,132 @@ mod tests {
             {"limit": "seven_day", "used": 80},
         ]});
         let shown = screen(&mut app, 160, 45);
-        assert!(has(&shown, "auto · /projets/demo · contexte 25 % · 1,25 $ · Limite de la semaine : 80 % utilisé"), "{shown:#?}");
+        assert!(has(&shown, "auto · /projets/demo · Contexte 25 / 100 · 75 % restants · 1,25 $ · Limite de la semaine : 80 % utilisé"), "{shown:#?}");
         assert!(redraw_after(&mut app, [Msg::Tick]));
         assert!(!redraw_after(&mut app, [Msg::Tick]));
+    }
+
+    #[test]
+    fn status_context_fits_between_the_live_action_and_controls() {
+        use crate::i18n::{with, Lang};
+        for (lang, action, full, short, stop) in [
+            (
+                Lang::Fr,
+                "Codex écrit",
+                "Contexte 64 k / 256 k · 75 % restants",
+                "Contexte 75 % restants",
+                "[arrêt]",
+            ),
+            (
+                Lang::En,
+                "Codex is writing",
+                "Context 64k / 256k · 75% left",
+                "Context 75% left",
+                "[stop]",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("codex", "Codex"));
+                app.busy = true;
+                app.activity.tokens = Some(64_000);
+                app.activity.window = Some(256_000);
+                app.transcript.delta("text", "Réponse");
+                for (columns, expected) in [(120, full), (80, full), (60, short), (42, "")] {
+                    let rows = screen(&mut app, columns, 24);
+                    let at = rows.iter().position(|row| row.contains(stop)).unwrap();
+                    let row = &rows[at];
+                    let left = row
+                        .split("  ")
+                        .find(|part| part.contains(action))
+                        .unwrap_or("");
+                    let expected = if expected.is_empty() {
+                        action.to_owned()
+                    } else {
+                        format!("{action} · {expected}")
+                    };
+                    assert!(left.ends_with(&expected), "{columns}: {row:?}");
+                    assert!(rows[at + 2].contains('╭'), "{rows:#?}");
+                }
+                for n in 0..40 {
+                    app.transcript.push(Item::Info(format!("line {n}")));
+                }
+                frame(&mut app, 80, 24);
+                press(&mut app, KeyCode::PageUp);
+                let buffer = frame(&mut app, 80, 24);
+                let (x, y) = locate(&buffer, &format!("[↓]{stop}")).unwrap();
+                assert_eq!(locate(&buffer, "75").unwrap().1, y);
+                tap(&mut app, x + 1, y);
+                assert!(app.reading.anchor.is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn status_context_needs_both_counts_from_the_same_request() {
+        let mut app = a_turn(("codex", "Codex"));
+        let task = app.task.clone().unwrap();
+        for usage in [
+            json!({"last":{"totalTokens":64000}}),
+            json!({"last":{"totalTokens":64000}, "modelContextWindow":0}),
+            json!({"last":{"outputTokens":25}, "total":{"totalTokens":64000}, "modelContextWindow":256000}),
+        ] {
+            app.update(Msg::Reply(
+                Call::Activity(task.clone()),
+                Ok(json!([
+                    {"seq":1, "kind":"budget.usage", "payload":{"added":{"tokens":42000}}},
+                    {"seq":2, "kind":"engine.codex.usage", "payload":{"tokenUsage":usage}}
+                ])),
+            ));
+            let rows = screen(&mut app, 80, 24);
+            assert!(!has(&rows, "Contexte"), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn status_context_tracks_current_usage_and_compaction() {
+        let mut app = a_turn(("codex", "Codex"));
+        let task = app.task.clone().unwrap();
+        let usage = |seq: u64, tokens: u64| {
+            json!({
+                "type":"activity", "taskId":task, "seq":seq, "kind":"engine.codex.usage",
+                "payload":{"tokenUsage":{"last":{"totalTokens":tokens}, "modelContextWindow":256_000}}
+            })
+        };
+        for (seq, tokens, remaining, color) in [
+            (1, 179_200, "30 % restants", theme::YELLOW),
+            (2, 230_400, "10 % restants", theme::RED),
+            (3, 256_000, "0 % restants", theme::RED),
+            (4, 257_000, "0 % restants", theme::RED),
+        ] {
+            app.update(Msg::Daemon(Incoming::Event(usage(seq, tokens))));
+            let buffer = frame(&mut app, 80, 24);
+            let at = locate(&buffer, remaining).expect(remaining);
+            assert_eq!(buffer[at].fg, color);
+        }
+        let compacted = json!({"seq":5,"kind":"engine.codex.compacted"});
+        let old = usage(4, 257_000);
+        app.update(Msg::Reply(
+            Call::Activity(task.clone()),
+            Ok(json!([old, compacted])),
+        ));
+        assert!(!has(&screen(&mut app, 80, 24), "Contexte"));
+        app.update(Msg::Daemon(Incoming::Event(usage(6, 64_000))));
+        app.update(Msg::Reply(
+            Call::Activity("another-task".into()),
+            Ok(json!([usage(7, 256_000)])),
+        ));
+        assert!(has(
+            &screen(&mut app, 80, 24),
+            "Contexte 64 k / 256 k · 75 % restants"
+        ));
+        app.update(Msg::Reply(
+            Call::Activity(task.clone()),
+            Ok(json!([old, compacted, usage(6, 64_000)])),
+        ));
+        assert!(has(
+            &screen(&mut app, 80, 24),
+            "Contexte 64 k / 256 k · 75 % restants"
+        ));
     }
 
     #[test]
@@ -4466,7 +4600,7 @@ mod tests {
         app.update(Msg::Daemon(Incoming::Event(
             json!({ "type": "activity", "taskId": task,
             "seq": 4, "kind": "engine.codex.usage", "payload": { "tokenUsage": {
-                "last": { "outputTokens": 2860 } } } }),
+                "last": { "totalTokens":64000, "outputTokens": 2860 }, "modelContextWindow":256000 } } }),
         )));
         let running = screen(&mut app, 100, 24);
         let at = running
@@ -4474,6 +4608,12 @@ mod tests {
             .position(|row| row.contains("python en cours"))
             .unwrap_or_else(|| panic!("{running:#?}"));
         assert!(running[at].contains("cargo test 0,0 s"), "{}", running[at]);
+        assert!(
+            running[at].contains("Contexte 75 % restants"),
+            "{}",
+            running[at]
+        );
+        assert!(screen(&mut app, 109, 24)[at].contains("Contexte 64 k / 256 k · 75 % restants"));
         assert!(
             running[at].ends_with(" s ⇣2,86 k [arrêt]"),
             "{}",

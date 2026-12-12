@@ -951,6 +951,8 @@ pub struct App {
     pub activity: Activity,
     /// The task's journal events the activity is counted from, live ones included.
     activity_events: Vec<Value>,
+    /// A local model or engine choice can precede its first journal event.
+    context_after: u64,
     /// A turn stopped on screen whose end the harness has not said yet: what it still
     /// sends is left out.
     pub(super) halting: bool,
@@ -1211,6 +1213,7 @@ impl App {
             ran: false,
             stop_asked: false,
             activity_events: Vec::new(),
+            context_after: 0,
             halting: false,
             queued: VecDeque::new(),
             steering: None,
@@ -1885,6 +1888,7 @@ impl App {
         // The input keeps its text and its images together: a draft goes to this session.
         self.activity = Activity::default();
         self.activity_events.clear();
+        self.context_after = 0;
         self.turn_seq = 0;
         self.turn_sent_ms = 0;
         self.reading = ReadingPosition::default();
@@ -4631,6 +4635,7 @@ impl App {
     /// The live activity changed, or was read: the footer of the turn that just ended
     /// says what it cost.
     fn activity_read(&mut self) {
+        self.activity = Activity::from_events(&self.activity_events, self.context_after);
         if let Some(model) = self.running_claude_model() {
             self.transcript.update_turn_model(claude_model_name(model));
         }
@@ -4842,8 +4847,18 @@ impl App {
         }
     }
 
+    fn forget_context(&mut self) {
+        self.context_after = self.latest_activity_seq();
+        self.activity.tokens = None;
+        self.activity.window = None;
+    }
+
     fn set_model(&mut self, model: String) {
-        self.settings.model = Some(model).filter(|id| !id.is_empty());
+        let model = Some(model).filter(|id| !id.is_empty());
+        if self.settings.model != model {
+            self.forget_context();
+        }
+        self.settings.model = model;
         let efforts = self.efforts();
         if self
             .settings
@@ -6042,7 +6057,6 @@ impl App {
                     .any(|known| known["seq"].as_i64() == seq)
                 {
                     self.activity_events.push(event.clone());
-                    self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
                     self.activity_read();
                 }
             }
@@ -6858,7 +6872,6 @@ impl App {
                                 self.activity_events.push(event.clone());
                             }
                         }
-                        self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
                         self.activity_read();
                     }
                 }
@@ -7301,7 +7314,6 @@ impl App {
                         .filter(|live| live["seq"].as_u64().is_some_and(|seq| seq > last)),
                 );
                 self.activity_events = journal;
-                self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
                 self.activity_read();
             }
             // The answer to an older request: the latest one stands.
@@ -9579,6 +9591,9 @@ impl App {
     }
 
     fn set_engine(&mut self, engine: String) {
+        if self.settings.engine.as_deref() != Some(&engine) {
+            self.forget_context();
+        }
         let from = self.task.is_some().then(|| self.engine_name());
         if self.task.is_some()
             && !self.closed
@@ -12510,6 +12525,7 @@ impl App {
         self.title = None;
         self.activity = Activity::default();
         self.activity_events.clear();
+        self.context_after = 0;
         self.turn_seq = 0;
         self.turn_sent_ms = 0;
         self.reset_turn_edits();
@@ -22626,6 +22642,31 @@ mod tests {
             Ok(json!({ "files": [{ "status": "A", "path": "b.rs", "add": 2, "del": 0 }] })),
         ));
         assert_eq!(app.changes.len(), 1);
+    }
+
+    #[test]
+    fn status_context_waits_for_usage_from_the_selected_model() {
+        let mut app = app();
+        app.task = Some("desk-model".into());
+        let usage = |seq: u64| {
+            json!({
+                "type":"activity", "taskId":"desk-model", "seq":seq, "kind":"engine.codex.usage",
+                "payload":{"tokenUsage":{"last":{"totalTokens":50000}, "modelContextWindow":200000}}
+            })
+        };
+        pushed(&mut app, usage(1));
+        assert_eq!(app.activity.percent(), Some(25));
+        app.set_model("another-model".into());
+        assert_eq!(app.activity.percent(), None);
+        app.update(Msg::Reply(
+            Call::Activity("desk-model".into()),
+            Ok(json!([usage(1)])),
+        ));
+        assert_eq!(app.activity.percent(), None);
+        pushed(&mut app, usage(2));
+        assert_eq!(app.activity.percent(), Some(25));
+        app.set_engine("claude".into());
+        assert_eq!(app.activity.percent(), None);
     }
 
     #[test]

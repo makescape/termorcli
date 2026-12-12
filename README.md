@@ -423,10 +423,17 @@ are configured by the user. Local project defaults apply to local sessions.
 `ORCLI_LANG` sets the fallback language when the options and files supply none.
 A resumed session keeps its engine and account.
 
-Set `status_line` to an ordered array to add information to the status line. The
-available items are `engine`, `model`, `effort`, `mode`, `context`, `cost`,
-`branch`, `folder`, `quota` and `clock`. An empty list keeps the default display.
-For example, `"status_line": ["branch", "context", "clock"]`.
+Above the prompt, `Context 64k / 256k · 75% left` means the last request used
+64,000 tokens of the model's 256,000-token window. The percentage tells you how
+much room remains in the conversation. Account limits are shown separately by
+`quota`. On narrow terminals the line shortens to `Context 75% left`, then hides
+the item if it cannot fit. It also hides it until the model reports enough data.
+
+Omit `status_line` or set it to `[]` for the default display. A nonempty array
+selects the items and their order. For example, `"status_line": ["branch", "context", "clock"]`
+keeps context between the branch and clock, while `"status_line": ["branch"]` hides it.
+Available items are `engine`, `model`, `effort`, `mode`, `context`, `cost`,
+`branch`, `folder`, `quota` and `clock`.
 
 ### Local plugins
 
