@@ -694,8 +694,16 @@ impl StatusReport {
                 }
                 _ => String::new(),
             };
+            let estimate = if app.activity.catalog_window {
+                "≈"
+            } else {
+                ""
+            };
             context.extend(said(
-                trf!("  {used}% used{detail}", "  {used} % utilisé{detail}"),
+                trf!(
+                    "  {estimate}{used}% used{detail}",
+                    "  {estimate}{used} % utilisé{detail}"
+                ),
                 TEXT,
             ));
             engine.push((tr!("Context", "Contexte").to_owned(), context));
@@ -769,7 +777,17 @@ impl StatusReport {
             let tokens = activity::count(tokens);
             let of = app.activity.window.map(activity::count);
             let value = match of {
-                Some(window) => trf!("{tokens} / {window} tokens", "{tokens} / {window} jetons"),
+                Some(window) => {
+                    let estimate = if app.activity.catalog_window {
+                        "≈"
+                    } else {
+                        ""
+                    };
+                    trf!(
+                        "{tokens} / {estimate}{window} tokens",
+                        "{tokens} / {estimate}{window} jetons"
+                    )
+                }
                 None => trf!("{tokens} tokens", "{tokens} jetons"),
             };
             session.push((tr!("Context", "Contexte").to_owned(), said(value, TEXT)));

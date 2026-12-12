@@ -1876,6 +1876,48 @@ mod tests {
     }
 
     #[test]
+    fn grok_context_shows_the_same_catalog_estimate_in_both_places() {
+        use crate::i18n::{with, Lang};
+        for (lang, remaining, detail, unknown) in [
+            (
+                Lang::En,
+                "≈97% left",
+                "7,038 / 256k tokens used",
+                "7,038 tokens · limit unknown",
+            ),
+            (
+                Lang::Fr,
+                "≈97 % restants",
+                "7 038 / 256 k jetons utilisés",
+                "7 038 jetons · limite inconnue",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("grok", "Grok"));
+                app.settings.model = Some("grok-4.7-build-fast".into());
+                let task = app.task.clone().unwrap();
+                let usage = |seq: u64, window: u64| {
+                    Msg::Daemon(Incoming::Event(json!({
+                        "type":"activity", "taskId":task, "seq":seq, "kind":"engine.grok.usage",
+                        "payload":{"usage":{"model":"grok-4.7-build-fast","totalTokens":7038,"contextWindow":window}}
+                    })))
+                };
+                app.update(usage(1, 256000));
+                let rows = screen(&mut app, 144, 38);
+                assert!(has(&rows, detail), "{rows:#?}");
+                assert_eq!(rows.iter().filter(|row| row.contains(remaining)).count(), 2);
+                assert!(rows
+                    .iter()
+                    .any(|row| row.contains("╰") && row.contains(remaining)));
+                assert!(has(&rows, &"█".repeat(34)));
+                app.update(usage(2, 0));
+                let rows = screen(&mut app, 144, 38);
+                assert!(has(&rows, unknown) && !has(&rows, remaining), "{rows:#?}");
+            });
+        }
+    }
+
+    #[test]
     fn composer_context_and_sidebar_share_the_reading_without_repeating_it_above() {
         use crate::i18n::{with, Lang};
         for (lang, full, short, remaining, detail, stop) in [

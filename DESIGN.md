@@ -237,12 +237,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   70% used and red from 90% used. Follow with `12,547 / 258k tokens used`, `$0.12 spent`
   and `Tools Used  4`. In French, show `Contexte`, `95 % restants`,
   `12 547 / 258 k jetons utilisés`, `0,12 $ dépensés` and `Outils utilisés  4`.
-  Without a reliable window show the known token count alone, or `…` if unknown.
-  Leave the gauge and percentage out until both counts are available. Values are read from the
-  task's journal when a turn ends and when a past session opens: the tokens of the last request to the
-  model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
-  the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
-  `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
+  When only the token count is known, show `7,038 tokens · limit unknown` or
+  `7 038 jetons · limite inconnue`. With no reading, show `…`. Leave the gauge and
+  percentage out until both counts are available. Use the latest request for this engine and
+  model. Never divide cumulative spend by a model limit. Prefer a measured session window.
+  Prefix the percentage with `≈` in the sidebar and composer when the limit comes from the
+  exact model's catalog. Grok, OpenRouter and compatible endpoints can supply this limit.
+  On resume, match an older request by the reported model and engine. Never borrow the largest
+  window in the list or a previous engine's window. Keep the task's cost (`budget.usage`
+  `usd`) and its `tool.requested` count independent of the last request.
 - **Footer**, as Grok's: one row of key hints (`Key:action  │  …`, *Colours*) for the state the
   screen is in, the messages in line counted first (`2 queued`):
   - nothing typed: `Shift+Tab:mode  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`, then

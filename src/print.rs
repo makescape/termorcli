@@ -613,10 +613,7 @@ fn turn(
             Err(error) => outcome.error = Some(error),
         }
     }
-    let mut usage_params = activity::params(&task);
-    if let Some(kinds) = usage_params["kinds"].as_array_mut() {
-        kinds.push(json!("turn.started"));
-    }
+    let usage_params = activity::params(&task, Some(&engine));
     let events = daemon
         .call("harness_journal", usage_params)
         .unwrap_or_default();
