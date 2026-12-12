@@ -4,7 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2021-orange)
 ![Platforms](https://img.shields.io/badge/builds-Linux%20x86__64-lightgrey)
-![CI: none](https://img.shields.io/badge/CI-none%20(local%20checks)-inactive)
+![Validation: local](https://img.shields.io/badge/validation-local-inactive)
 
 A coding agent in your terminal. orcli drives Claude Code, Codex and other engines through
 [Orcharness](https://github.com/makescape/orcharness). Kernel runs the model's code in a sandboxed
@@ -470,8 +470,11 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
 ```
 
-The last two check the code of the other systems from this one. No CI runs these commands: run them
-before a merge.
+Run these checks locally before merging. The last two check Linux and Apple Silicon targets
+without running their binaries. The project keeps this validation local by decision of
+2026-12-11. The separate [native packaging workflow](.github/workflows/native-release.yml)
+covers selected draft pull requests and manual release checks. It does not run this suite
+on every pull request. See [native release checks](docs/native-release-ci.md).
 
 `src/tui` holds the interface: `app` (state and what changes it), `view` (the screen), `transcript`,
 `editor`, `dialog`. The screen is tested on ratatui's `TestBackend`; nine ignored tests go through a real
