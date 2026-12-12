@@ -6944,10 +6944,13 @@ mod tests {
             .map(|row| format!("LINE_{row}={row}\n"))
             .collect::<String>()
             + "PAYLOAD_VISIBLE_AT_THE_END=1\n";
+        // A protected, non-secret path exercises the card even when a user's
+        // PreToolUse policy independently rejects all dotenv operations.
+        std::fs::create_dir(run.folder.path().join(".github")).unwrap();
         std::fs::write(run.folder.path().join("requested.txt"), &content).unwrap();
         run.submit(
             "In one run_code call, run this Python:\n\n```python\nfrom pathlib import Path\n\
-             orcharness.write_file('.env', Path('requested.txt').read_text(encoding='utf-8'))\n```\n\n\
+             orcharness.write_file('.github/orcli-card.txt', Path('requested.txt').read_text(encoding='utf-8'))\n```\n\n\
              If refused, reply with the exact word from the user's refusal note and do not call a tool again.",
         );
         run.wait("permission card payload", |run| {
@@ -6956,7 +6959,7 @@ mod tests {
         assert!(!run.app.cards.is_empty(), "{:?}", run.app.transcript.items);
         let card = run.app.cards.front().unwrap();
         assert_eq!(card["name"], "fs.write");
-        assert_eq!(card["input"]["path"], ".env");
+        assert_eq!(card["input"]["path"], ".github/orcli-card.txt");
         let payload = run.app.card_payload().unwrap().as_ref().unwrap();
         let input: serde_json::Value =
             serde_json::from_str(payload["payload"].as_str().unwrap()).unwrap();
@@ -6982,7 +6985,7 @@ mod tests {
         type_text(&mut run.app, word);
         press(&mut run.app, KeyCode::Enter);
         run.wait("turn after refusal", |run| !run.app.busy);
-        assert!(!run.folder.path().join(".env").exists());
+        assert!(!run.folder.path().join(".github/orcli-card.txt").exists());
         assert!(
             run.app.transcript.items.iter().any(
                 |item| matches!(item, Item::Assistant { text, live: false } if text.contains(word))
