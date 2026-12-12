@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/makescape/orcli?label=release)](https://github.com/makescape/orcli/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2021-orange)
-![Platforms](https://img.shields.io/badge/builds-Linux%20x86__64-lightgrey)
+[![Platforms](https://img.shields.io/badge/v0.2.0-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](https://github.com/makescape/orcli/releases/tag/v0.2.0)
 ![Validation: local](https://img.shields.io/badge/validation-local-inactive)
 
 A coding agent in your terminal. orcli drives Claude Code, Codex and other engines through
@@ -12,9 +12,9 @@ Python kernel. Bash runs one shell tool in Bubblewrap on Linux. Both support per
 changing engines within the same task.
 
 > [!NOTE]
-> Published builds cover **Linux x86_64**. macOS and Windows install from the sources
-> ([Install from local checkouts](#install-from-local-checkouts)). Feedback is welcome in the
-> [issues](https://github.com/makescape/orcli/issues).
+> [orcli v0.2.0](https://github.com/makescape/orcli/releases/tag/v0.2.0) includes **Linux x86_64**,
+> **macOS on Apple Silicon** and **Windows x64** packages. The Bash harness is Linux only.
+> This README describes the current source tree. See [Install](#install) for the published packages.
 
 ## Contents
 
@@ -40,6 +40,9 @@ changing engines within the same task.
 - English or French interface (`--lang fr`).
 
 ## Quick start
+
+On Linux or macOS, run the installer below. On Windows, use the [Windows installer](#install)
+and start with `cd your-project` in the same example.
 
 ```sh
 curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
@@ -478,6 +481,14 @@ cache and may be unknown until a check succeeds. Their JSON output includes an `
 object. Run `orcli update --check` to check the release metadata immediately without writing
 to the installation.
 
+| Command | English | Français |
+| --- | --- | --- |
+| `orcli update --check` | Check for updates without installing them. | Vérifie les mises à jour sans les installer. |
+| `orcli update` | Update a release installation of orcli and its harness. | Met à jour la version publiée d’orcli et son harness. |
+| `orcli harness update` | Update only the harness. | Met à jour uniquement le harness. |
+
+Use `orcli --lang fr update --check` for the report in French.
+
 Set the release channel and update policy in your user `config.json` or in a user profile.
 
 ```json
@@ -536,31 +547,38 @@ The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([j
 
 ## Install
 
-Linux x86_64, without Rust or the sources:
+Linux x86_64 and Apple Silicon macOS use the same installer. It downloads prebuilt binaries.
 
 ```sh
 curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
 ```
 
-`install.sh` (`scripts/install-release.sh`) downloads `orcli-<target>.tar.gz` and `SHA256SUMS` from the
-orcli release and checks the archive, then has the new orcli install its harness (`orcli harness
-update`: the newest `orcharness-kernel-<target>.tar.gz` of its RPC protocol on the releases of `makescape/orcharness`,
-checked against that release's `SHA256SUMS` and every file against its `harness.json`) before orcli itself
-is put in place, and links `~/.local/bin/orcli`. Any refusal keeps the previous installation. Run the same
-command again, or `orcli upgrade`, to update both; `orcli harness update` alone updates the harness. `--version <tag>` installs a
-given orcli release, `--home <dir>` another folder. You need Claude Code or Codex signed in (or an API key) for
-an engine to answer: `orcli doctor` says what is missing.
+The [Unix installer](scripts/install-release.sh) links `~/.local/bin/orcli`. To select a version or
+installation folder, download `install.sh` and run `bash install.sh --version <tag> --home <dir>`.
 
-macOS and Windows have no published build yet: install from the sources below. A release is built by
-`scripts/package-release.sh` on each system it covers.
+On Windows x64, download `install.cmd` and `install.ps1` from the **same**
+[orcli release](https://github.com/makescape/orcli/releases/latest) into one folder.
+Open PowerShell in that folder and run the launcher.
+
+```powershell
+.\install.cmd
+```
+
+The [Windows installer](scripts/install-release.ps1) adds the installation's `bin` folder
+to your user PATH. Use `-NoPath` to keep PATH unchanged, `-Version <tag>` to select an orcli
+release or `-OrcliHome <folder>` to change the destination.
+
+Both installers check the orcli archive against `SHA256SUMS`. The new CLI selects the newest
+compatible [Orcharness release](https://github.com/makescape/orcharness/releases) that includes
+your platform and RPC protocol. It checks the archive and each file in `harness.json` before
+switching the installed pair. Versions can differ across platforms. Run `orcli --version`
+and `orcli status` to check the pair, then `orcli doctor` to check engine access.
 
 ## Current limits
 
 - Packages are checked with SHA-256. A retained harness package can be selected manually in `harness/current`.
-- Published builds for macOS and Windows.
-- Attachments other than pasted images.
+- Direct file attachments are limited to images. Use `-i` in print mode or paste an image in a session.
 - A data compatibility floor that refuses a harness older than the data.
-- On Windows, a job object that ends the daemon when orcli is killed.
 
 ## Install from local checkouts
 
@@ -602,8 +620,8 @@ scripts/uninstall.sh [--home <dir>] [--purge]
 Removes the app, the harness packages and the `~/.local/bin/orcli` link (only when it still points at this
 installation). The data (`data/`, `history.jsonl`, `last.json`) stays for a later install; `--purge` deletes the
 whole `<home>`. Linux and macOS only: on Windows, delete `%LOCALAPPDATA%\orcli` and its `bin\` from the
-user's PATH by hand. Both scripts speak
-English, and French with `ORCLI_LANG=fr`; `install.ps1` still speaks French only.
+user's PATH by hand. The local installation scripts and the Unix uninstaller use English
+by default. Set `ORCLI_LANG=fr` to read their messages and help in French.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
 `[Image #N]` and the image is sent with the message, in its `images` (at most 10, 3.75 MB each; the harness
