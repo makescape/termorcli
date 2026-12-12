@@ -406,6 +406,7 @@ pub struct Transcript {
     tick: Cell<usize>,
     /// The task list the engine last set (`TodoWrite`), for the sidebar.
     pub todos: Vec<Todo>,
+    codex_checklist_seq: Option<u64>,
     /// The last rate limit the engine reported (`seven_day: allowed_warning`): the sidebar
     /// says it, not the conversation.
     pub limit: Option<String>,
@@ -1176,6 +1177,19 @@ impl Transcript {
             .any(|item| matches!(item, Item::Plan(text) if !text.trim().is_empty()))
     }
 
+    pub fn show_proposed_plan(&mut self, text: &str) {
+        if let Some(at) = self.items[self.turn_from..]
+            .iter()
+            .rposition(|item| matches!(item, Item::Plan(_)))
+            .map(|at| self.turn_from + at)
+        {
+            self.items[at] = Item::Plan(text.to_owned());
+            self.changed(at);
+        } else {
+            self.push(Item::Plan(text.to_owned()));
+        }
+    }
+
     /// The turn ended: nothing is being written any more, and its footer says how.
     pub fn end_turn(
         &mut self,
@@ -1511,11 +1525,22 @@ impl Transcript {
     /// tool result completes its call.
     #[cfg(test)]
     pub fn entries(&mut self, entries: &Value) {
-        self.live_entries(entries, false, true);
+        self.live_entries(entries, false, true, None);
     }
 
-    pub fn live_entries(&mut self, entries: &Value, steering: bool, codex_checklist: bool) {
+    pub fn live_entries(
+        &mut self,
+        entries: &Value,
+        steering: bool,
+        codex_checklist: bool,
+        sequence: Option<u64>,
+    ) {
         let now = Instant::now();
+        let fresh_checklist = codex_checklist
+            && sequence
+                .zip(self.codex_checklist_seq)
+                .is_none_or(|(new, last)| new > last);
+        let mut saw_checklist = false;
         for entry in entries.as_array().into_iter().flatten() {
             if steering {
                 self.live_user_entry(entry, now);
@@ -1527,10 +1552,17 @@ impl Transcript {
                     Some("tool_result") => block["toolUseId"].as_str(),
                     _ => None,
                 };
-                if codex_checklist || !id.is_some_and(|id| id.starts_with("codex-todo-")) {
-                    self.block(role, block, entry, now);
+                if id.is_some_and(|id| id.starts_with("codex-todo-")) {
+                    if !fresh_checklist {
+                        continue;
+                    }
+                    saw_checklist = true;
                 }
+                self.block(role, block, entry, now);
             }
+        }
+        if saw_checklist && sequence.is_some() {
+            self.codex_checklist_seq = sequence;
         }
     }
 

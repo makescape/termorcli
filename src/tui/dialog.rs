@@ -324,6 +324,10 @@ pub enum Dialog {
         input: super::editor::Editor,
         error: Option<String>,
     },
+    PlanNote {
+        input: super::editor::Editor,
+        error: Option<String>,
+    },
     Confirm {
         title: &'static str,
         message: String,
@@ -813,7 +817,30 @@ pub fn modes(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
 
 /// What follows a plan, as `(id, label, hint)`: the mode that builds it, or `plan` to keep
 /// planning.
-pub fn plan_choices(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+pub fn plan_choices(
+    bash: bool,
+    identified: bool,
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    if identified {
+        return vec![
+            (
+                "auto",
+                tr!("run the plan in auto mode", "exécuter le plan en mode auto"),
+                tr!(
+                    "Sandboxed · asks for sensitive calls",
+                    "En sandbox · demande pour les appels sensibles"
+                ),
+            ),
+            (
+                "plan",
+                tr!("keep planning", "continuer à planifier"),
+                tr!(
+                    "Continue in Plan with an optional note",
+                    "Continue en mode plan avec une remarque facultative"
+                ),
+            ),
+        ];
+    }
     let mut choices: Vec<_> = modes(bash)
         .into_iter()
         .filter_map(|(id, _, hint)| {

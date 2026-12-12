@@ -310,6 +310,7 @@ pub enum Call {
     UserShell(String),
     Stop,
     Answer,
+    PlanDecision(String, String, bool),
     CardPayload(String),
     CardAnswer(String),
     RulesProject(u64),
@@ -888,6 +889,13 @@ pub struct App {
     pub asking: dialog::Asking,
     /// A plan turn just ended: the row selected among what to do with the plan.
     pub plan_offer: Option<usize>,
+    /// Opaque identifier of the host proposal for the active task.
+    plan_proposal: Option<String>,
+    /// Newest proposal or invalidation seen for the active task.
+    plan_seq: Option<u64>,
+    /// The decision reply and its running status can arrive in either order.
+    plan_deciding: Option<String>,
+    plan_waiting_turn: bool,
     /// Rows of the help scrolled past, when it is taller than the screen.
     pub dialog: Option<Dialog>,
     fork_points: Vec<sessions::ForkPoint>,
@@ -1243,6 +1251,10 @@ impl App {
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
+            plan_proposal: None,
+            plan_seq: None,
+            plan_deciding: None,
+            plan_waiting_turn: false,
             dialog: None,
             fork_points: Vec::new(),
             changes: Vec::new(),
@@ -5132,6 +5144,18 @@ impl App {
                     }
                 }
             }
+            Msg::Term(Event::Paste(text))
+                if matches!(self.dialog, Some(Dialog::PlanNote { .. })) =>
+            {
+                if let Some(Dialog::PlanNote { input, error }) = self
+                    .dialog
+                    .as_mut()
+                    .filter(|_| self.plan_deciding.is_none())
+                {
+                    input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    *error = None;
+                }
+            }
             // Pasted over a question, the text is its free answer.
             Msg::Term(Event::Paste(text))
                 if self.dialog.is_none() && self.cards.is_empty() && !self.questions.is_empty() =>
@@ -5997,6 +6021,7 @@ impl App {
             }
             // What the task uses and the tools it calls, live (harness 0.2.4+).
             "activity" if self.mine(event) => {
+                self.plan_activity(event);
                 let seq = event["seq"].as_i64();
                 if !self
                     .activity_events
@@ -6044,6 +6069,7 @@ impl App {
                     &event["entries"],
                     self.supports("steerProtocol"),
                     self.supports("codexChecklistProtocol"),
+                    event["seq"].as_u64(),
                 );
                 // A committed message that goes on from the text received adds its end.
                 if self.reduced_motion {
@@ -6085,8 +6111,13 @@ impl App {
                 }
                 if event["state"] == "running"
                     && !self.busy
-                    && (self.goal_mutating || self.goal["status"] == "active")
+                    && (self.plan_waiting_turn
+                        || self.plan_proposal.is_some()
+                        || self.goal_mutating
+                        || self.goal["status"] == "active")
                 {
+                    self.clear_plan_proposal();
+                    self.plan_waiting_turn = false;
                     self.transcript.begin_turn(self.head());
                     self.busy = true;
                     self.stop_asked = false;
@@ -6126,14 +6157,21 @@ impl App {
                     }
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran && self.busy => {
-                        let offer = std::mem::take(&mut self.plan_turn)
-                            && event["error"].is_null()
+                        let plan_turn = std::mem::take(&mut self.plan_turn);
+                        let offer = if self.identified_plan() {
+                            self.plan_proposal.is_some()
+                        } else {
+                            plan_turn
+                                && (!matches!(
+                                    self.settings.engine.as_deref(),
+                                    Some("claude" | "codex")
+                                ) || self.transcript.turn_has_plan())
+                        } && event["error"].is_null()
                             && self.queued.is_empty()
-                            && self.steering.is_none()
-                            && (!matches!(
-                                self.settings.engine.as_deref(),
-                                Some("claude" | "codex")
-                            ) || self.transcript.turn_has_plan());
+                            && self.steering.is_none();
+                        if !event["error"].is_null() {
+                            self.clear_plan_proposal();
+                        }
                         let before = self.alerts.len();
                         self.turn_ended(Outcome::Done);
                         self.drain();
@@ -6168,6 +6206,8 @@ impl App {
                     }
                     // A task of the journal stays: the next message resumes it.
                     Some(state @ ("failed" | "closed")) => {
+                        self.clear_plan_proposal();
+                        self.plan_waiting_turn = false;
                         self.turn_ended(match state {
                             "failed" => Outcome::Failed,
                             _ => Outcome::Stopped,
@@ -6448,6 +6488,11 @@ impl App {
             (Call::Status, Ok(status)) => {
                 self.can_prepare = status["prepareProtocol"].as_u64().is_some();
                 self.status = status;
+                if self.plan_proposal.is_some() {
+                    self.offer_plan();
+                } else if self.identified_plan() {
+                    self.plan_offer = None;
+                }
                 self.read_task_placement();
                 if self.starting {
                     self.subscribe();
@@ -6457,6 +6502,36 @@ impl App {
                 self.flash(error);
                 if self.starting {
                     self.subscribe();
+                }
+            }
+            (Call::PlanDecision(task, plan, approve), result)
+                if self.task.as_ref() == Some(&task)
+                    && self.plan_deciding.as_ref() == Some(&plan) =>
+            {
+                self.plan_deciding = None;
+                match result {
+                    Ok(_) => {
+                        if self.plan_proposal.as_ref() == Some(&plan) {
+                            self.clear_plan_proposal();
+                        }
+                        if approve {
+                            self.set_mode("auto".to_owned());
+                        } else if self.plan_proposal.is_some() {
+                            self.offer_plan();
+                        }
+                        self.drain();
+                    }
+                    Err(reason) => {
+                        self.plan_waiting_turn = false;
+                        if let Some(Dialog::PlanNote { error, .. }) = &mut self.dialog {
+                            *error = Some(reason);
+                        } else {
+                            if self.plan_proposal.as_ref() == Some(&plan) {
+                                self.offer_plan();
+                            }
+                            self.flash(reason);
+                        }
+                    }
                 }
             }
             (Call::Workers(task), result) if self.worker_coordinator() == Some(task.as_str()) => {
@@ -8315,7 +8390,7 @@ impl App {
             return self.preview_match(None);
         }
         if let Some(selected) = self.plan_offer {
-            let rows = dialog::plan_choices(self.bash_harness);
+            let rows = self.plan_choices();
             match action {
                 Some(Up | CycleMode) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
@@ -8673,15 +8748,84 @@ impl App {
         }
     }
 
-    /// A plan turn just ended and nothing else waits: build it in a mode, or keep
-    /// planning. Once per turn, and only while the mode is still `plan`. The choice takes
-    /// the place of the input, so the plan above it stays readable.
+    pub fn identified_plan(&self) -> bool {
+        self.plan_proposal.is_some() || self.supports("planDecisionProtocol")
+    }
+
+    pub fn plan_choices(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        dialog::plan_choices(self.bash_harness, self.identified_plan())
+    }
+
+    fn clear_plan_proposal(&mut self) {
+        self.plan_proposal = None;
+        self.plan_offer = None;
+        if matches!(self.dialog, Some(Dialog::PlanNote { .. })) {
+            self.dialog = None;
+        }
+    }
+
+    fn plan_activity(&mut self, event: &Value) {
+        let Some(seq) = event["seq"].as_u64() else {
+            return;
+        };
+        if self.plan_seq.is_some_and(|known| seq <= known) {
+            return;
+        }
+        match event["kind"].as_str() {
+            Some("plan.proposed") if !self.halting => {
+                let payload = &event["payload"];
+                let (Some(id), Some(text)) = (
+                    payload["planId"].as_str().filter(|id| !id.is_empty()),
+                    payload["text"]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty()),
+                ) else {
+                    return;
+                };
+                self.plan_seq = Some(seq);
+                self.clear_plan_proposal();
+                self.plan_proposal = Some(id.to_owned());
+                self.transcript.show_proposed_plan(text);
+                self.offer_plan();
+            }
+            Some(
+                "turn.started"
+                | "task.mode_changed"
+                | "checkpoint.restored"
+                | "task.rebased"
+                | "task.engine_changed",
+            ) => {
+                self.plan_seq = Some(seq);
+                self.clear_plan_proposal();
+            }
+            _ => {}
+        }
+    }
+
+    /// Once the plan turn is idle, show its choice in the composer's place.
     fn offer_plan(&mut self) {
-        if self.busy || self.dialog.is_some() || self.settings.mode != PLAN {
+        if self.busy || self.halting || self.dialog.is_some() || self.settings.mode != PLAN {
+            return;
+        }
+        if self.identified_plan() {
+            if self.plan_proposal.is_some()
+                && self.plan_deciding.is_none()
+                && self.queued.is_empty()
+                && self.steering.is_none()
+                && self.supports("planDecisionProtocol")
+                && self
+                    .task
+                    .as_ref()
+                    .and_then(|task| self.states.get(task))
+                    .is_some_and(|state| state == "idle")
+            {
+                self.plan_offer = Some(0);
+            }
             return;
         }
         // The mode used before the plan comes first to hand.
-        let at = dialog::plan_choices(self.bash_harness)
+        let at = self
+            .plan_choices()
             .iter()
             .position(|(id, _, _)| *id == self.build_mode);
         self.plan_offer = Some(at.unwrap_or(0));
@@ -8690,6 +8834,17 @@ impl App {
     /// What was chosen after a plan: a build mode carries it out from the next turn on,
     /// `plan` keeps planning.
     fn take_plan(&mut self, id: &str) {
+        if self.identified_plan() {
+            if id == PLAN {
+                self.dialog = Some(Dialog::PlanNote {
+                    input: Editor::default(),
+                    error: None,
+                });
+            } else if id == "auto" {
+                self.decide_plan(true, None);
+            }
+            return;
+        }
         if id == PLAN {
             return self.flash(tr!(
                 "still in plan mode: say what to change",
@@ -8706,11 +8861,68 @@ impl App {
         }
     }
 
+    fn decide_plan(&mut self, approve: bool, note: Option<&str>) {
+        let (Some(task), Some(plan)) = (self.task.clone(), self.plan_proposal.clone()) else {
+            return;
+        };
+        if self.plan_deciding.is_some()
+            || self.busy
+            || !self.supports("planDecisionProtocol")
+            || !self.states.get(&task).is_some_and(|state| state == "idle")
+        {
+            return;
+        }
+        let mut params = json!({
+            "taskId": task,
+            "planId": plan,
+            "decision": if approve { "approve" } else { "keep_planning" },
+        });
+        if approve {
+            params["mode"] = json!("auto");
+        } else if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
+            params["note"] = json!(note);
+        }
+        self.plan_deciding = Some(plan.clone());
+        self.plan_waiting_turn = true;
+        self.call(
+            Call::PlanDecision(task, plan, approve),
+            "harness_plan_decide",
+            params,
+        );
+    }
+
+    fn plan_note_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
+        let Some(Dialog::PlanNote { input, error }) = &mut self.dialog else {
+            return;
+        };
+        if self.plan_deciding.is_some() {
+            return;
+        }
+        match action {
+            Some(Cancel) => {
+                self.dialog = None;
+                self.offer_plan();
+                if self.plan_offer.is_some() {
+                    self.plan_offer = Some(1);
+                }
+            }
+            Some(Submit) => {
+                let note = input.text().to_owned();
+                self.decide_plan(false, Some(&note));
+            }
+            _ => edit_line(input, error, action, key),
+        }
+    }
+
     /// No question of the model waits any more, nor the choice that follows a plan.
     fn forget_asked(&mut self) {
         self.questions.clear();
         self.asking = dialog::Asking::default();
-        self.plan_offer = None;
+        self.clear_plan_proposal();
+        self.plan_seq = None;
+        self.plan_deciding = None;
+        self.plan_waiting_turn = false;
     }
 
     /// The question card keeps every draft until the whole request is sent or skipped.
@@ -9123,6 +9335,7 @@ impl App {
         }
         self.busy = false;
         self.halting = true;
+        self.clear_plan_proposal();
         self.turns += u32::from(self.ran);
         self.close_turn(Outcome::Stopped);
         if let Some(task) = &self.task {
@@ -9487,6 +9700,7 @@ impl App {
             || self.compact_requested
             || self.range_send.is_some()
             || self.steering.is_some()
+            || self.plan_waiting_turn
             || self.shell_pending.is_some()
         {
             return;
@@ -9744,6 +9958,13 @@ impl App {
         mode: Option<&str>,
         blocks: &[String],
     ) -> Result<(), String> {
+        if self.plan_waiting_turn {
+            return Err(tr!(
+                "Waiting for the plan decision to start its turn…",
+                "En attente du démarrage du tour de décision du plan…"
+            )
+            .to_owned());
+        }
         if self.signing_out {
             return Err(tr!("Signing out…", "Déconnexion en cours…").to_owned());
         }
@@ -9892,7 +10113,7 @@ impl App {
             }
         }
         self.plan_turn = mode.is_none() && self.settings.mode == PLAN;
-        self.plan_offer = None;
+        self.clear_plan_proposal();
         let text = message.text.clone();
         // A scoped review can be retried from its picker with the same permissions.
         self.in_flight = mode.is_none().then_some(message);
@@ -10470,6 +10691,12 @@ impl App {
         };
         if self.edit_revision.is_some_and(|known| known >= seq) {
             return;
+        }
+        if let Ok(seq) = u64::try_from(seq) {
+            if self.plan_seq.is_none_or(|known| seq > known) {
+                self.plan_seq = Some(seq);
+                self.clear_plan_proposal();
+            }
         }
         self.turn_edit = match self.turn_edit {
             Some(TurnEditProgress::Requested) => Some(TurnEditProgress::Notified),
@@ -12540,6 +12767,9 @@ impl App {
         }
         if matches!(self.dialog, Some(Dialog::DenialNote { .. })) {
             return self.denial_note_key(action, key);
+        }
+        if matches!(self.dialog, Some(Dialog::PlanNote { .. })) {
+            return self.plan_note_key(action, key);
         }
         if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
             return self.confirm_key(action);
@@ -21701,6 +21931,133 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn an_identified_plan_approves_the_proposed_id_only_after_idle() {
+        let mut app = app();
+        app.status["planDecisionProtocol"] = json!(1);
+        app.settings.mode = PLAN.to_owned();
+        let task = running(&mut app);
+        app.event(&json!({"type":"activity", "taskId":task, "seq":41,
+            "kind":"plan.proposed", "payload":{
+                "planId":"opaque.revision.1", "text":"1. Review changes",
+                "engine":"claude", "revision":"checkpoint"
+            }
+        }));
+        assert!(app.plan_offer.is_none());
+        idle(&mut app, &task);
+        assert_eq!(app.plan_offer, Some(0));
+        assert!(app.transcript.items.iter().any(|item| matches!(item,
+            Item::Plan(text) if text == "1. Review changes"
+        )));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_plan_decide"),
+            vec![json!({
+                "taskId":task, "planId":"opaque.revision.1", "decision":"approve", "mode":"auto"
+            })]
+        );
+        assert!(calls_of(&app, "harness_send").is_empty());
+        assert_eq!(app.settings.mode, PLAN);
+        app.update(Msg::Reply(
+            Call::PlanDecision(task.clone(), "opaque.revision.1".into(), true),
+            Ok(Value::Null),
+        ));
+        assert_eq!(app.settings.mode, "auto");
+        pushed(
+            &mut app,
+            json!({"type":"status", "taskId":task, "state":"running"}),
+        );
+        assert!(app.busy);
+        idle(&mut app, &task);
+        assert!(!app.busy);
+        assert!(app.plan_offer.is_none());
+    }
+
+    #[test]
+    fn an_identified_plan_preserves_optional_feedback_after_a_refusal() {
+        use crate::i18n::with;
+        for (language, auto, keep) in [
+            (Lang::En, "run the plan in auto mode", "keep planning"),
+            (
+                Lang::Fr,
+                "exécuter le plan en mode auto",
+                "continuer à planifier",
+            ),
+        ] {
+            with(language, || {
+                let mut app = app();
+                app.status = json!({"planDecisionProtocol":1});
+                app.settings.mode = PLAN.to_owned();
+                let task = running(&mut app);
+                app.event(&json!({"type":"activity", "taskId":task, "seq":42,
+                    "kind":"plan.proposed", "payload":{"planId":"revision.2","text":"Plan"}
+                }));
+                idle(&mut app, &task);
+                let labels = app
+                    .plan_choices()
+                    .iter()
+                    .map(|&(_, label, _)| label)
+                    .collect::<Vec<_>>();
+                assert_eq!(labels, [auto, keep]);
+                press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+                assert_eq!(app.plan_offer, Some(1));
+                assert!(calls_of(&app, "harness_plan_decide").is_empty());
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(matches!(app.dialog, Some(Dialog::PlanNote { .. })));
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert_eq!(app.plan_offer, Some(1));
+                assert!(calls_of(&app, "harness_plan_decide").is_empty());
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                app.update(Msg::Term(Event::Paste("Ajouter une étape".into())));
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert_eq!(
+                    calls_of(&app, "harness_plan_decide"),
+                    vec![json!({
+                        "taskId":task, "planId":"revision.2", "decision":"keep_planning",
+                        "note":"Ajouter une étape"
+                    })]
+                );
+                app.update(Msg::Reply(
+                    Call::PlanDecision(task.clone(), "revision.2".into(), false),
+                    Err("expired proposal".into()),
+                ));
+                assert!(
+                    matches!(&app.dialog, Some(Dialog::PlanNote { input, error: Some(error) })
+                    if input.text() == "Ajouter une étape" && error == "expired proposal")
+                );
+                assert_eq!(app.settings.mode, PLAN);
+                assert!(calls_of(&app, "harness_send").is_empty());
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert!(app.plan_offer.is_none());
+                assert_eq!(calls_of(&app, "harness_plan_decide").len(), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn a_stale_or_unsupported_identified_plan_cannot_start_a_build() {
+        let mut app = app();
+        app.settings.mode = PLAN.to_owned();
+        let task = running(&mut app);
+        let proposal = json!({"type":"activity", "taskId":task, "seq":31,
+            "kind":"plan.proposed","payload":{"planId":"stale.proposal","text":"Plan"}
+        });
+        app.event(&proposal);
+        idle(&mut app, &task);
+        assert!(app.plan_offer.is_none());
+        app.event(
+            &json!({"type":"activity", "taskId":task, "seq":32, "kind":"checkpoint.restored"}),
+        );
+        app.status = json!({"planDecisionProtocol":1});
+        app.event(&proposal);
+        assert!(app.plan_offer.is_none());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_plan_decide").is_empty());
+        assert!(calls_of(&app, "harness_send").is_empty());
     }
 
     #[test]

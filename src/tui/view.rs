@@ -254,6 +254,18 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             tr!("Tell the model why", "Dis au modèle pourquoi"),
             tr!("send", "envoyer"),
         ),
+        Some(Dialog::PlanNote { input, error }) => line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!(
+                "Plan feedback (optional)",
+                "Remarque sur le plan (facultative)"
+            ),
+            tr!("keep planning", "continuer à planifier"),
+        ),
         Some(Dialog::Confirm { title, message, .. }) => {
             confirm_box(frame, area, title, message, &app.keys);
         }
@@ -1476,7 +1488,7 @@ fn question_lines(
 }
 
 /// What to do with the plan a turn just ended on.
-fn plan_lines(selected: usize, room: usize, keys: &Keys, bash: bool) -> Vec<Line<'static>> {
+fn plan_lines(selected: usize, room: usize, app: &App) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("›  ", theme::on_surface(HINT)),
@@ -1489,7 +1501,7 @@ fn plan_lines(selected: usize, room: usize, keys: &Keys, bash: bool) -> Vec<Line
         ]),
         Line::default(),
     ];
-    let choices = dialog::plan_choices(bash);
+    let choices = app.plan_choices();
     // The hints start on one column.
     let widest = choices.iter().map(|(_, label, _)| width(label)).max();
     for (at, (_, label, hint)) in choices.into_iter().enumerate() {
@@ -1499,13 +1511,20 @@ fn plan_lines(selected: usize, room: usize, keys: &Keys, bash: bool) -> Vec<Line
     }
     lines.push(Line::default());
     let hints = modal::with_nav(
-        keys,
+        &app.keys,
         tr!("choose", "choisir"),
         modal::bound(
-            keys,
+            &app.keys,
             &[
                 (KeyAction::Submit, tr!("confirm", "valider")),
-                (KeyAction::Cancel, tr!("keep planning", "garder le plan")),
+                (
+                    KeyAction::Cancel,
+                    if app.identified_plan() {
+                        tr!("dismiss", "fermer")
+                    } else {
+                        tr!("keep planning", "garder le plan")
+                    },
+                ),
             ],
         ),
     );
@@ -2480,9 +2499,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
                 .max(1),
             &app.keys,
         )),
-        (None, None, Some(selected)) => {
-            Some(plan_lines(selected, room, &app.keys, app.bash_harness))
-        }
+        (None, None, Some(selected)) => Some(plan_lines(selected, room, app)),
         (None, None, None) => None,
     };
     let low = match &card {

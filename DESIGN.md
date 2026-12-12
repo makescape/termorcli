@@ -768,6 +768,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   stay in plan mode: the next message refines the plan and its turn asks again. Shift+Tab selects
   the previous row without changing mode or sending a turn. Other keys keep
   the list and do their own work (scrolling the conversation). Its keys are the footer's.
+  When the host advertises identified plan decisions, the card opens at idle for `plan.proposed`.
+  It offers `run the plan in auto mode` and `keep planning` in the same chrome. The second row
+  opens a short optional note with Enter to send and Esc to return to the choices. Esc on the
+  choices dismisses the card. Only Enter sends a decision for the proposal's identifier. The
+  footer and sidebar switch to Auto after the daemon accepts approval.
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)

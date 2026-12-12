@@ -5022,12 +5022,15 @@ mod tests {
             Call::Status,
             Ok(json!({ "codexChecklistProtocol": 1 })),
         ));
-        app.update(update(31, todos));
+        app.update(update(31, todos.clone()));
         let view = screen(&mut app, 130, 32);
         assert!(has(&view, "Tâches  1/3"), "{view:?}");
+        assert!(has(&view, "◆ tâches 1/3"), "{view:?}");
         assert!(has(&view, "Vérification en cours"));
         assert!(has(&view, "Rendre"));
         app.update(update(32, json!([])));
+        assert!(app.transcript.todos.is_empty());
+        app.update(update(31, todos));
         assert!(app.transcript.todos.is_empty());
         assert!(!has(&screen(&mut app, 130, 32), "Tâches  1/3"));
     }
@@ -6304,83 +6307,94 @@ mod tests {
         crate::install::selected(program.into()).unwrap()
     }
 
-    /// A real turn through the real daemon, on the screen of a test: run by hand with
-    /// `ORCLI_HARNESS=<orcharness-kerneld> ORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
-    /// It spends one small turn of the default engine's account.
+    fn visible_turn_evidence(app: &App, rows: &[String], answer: &str) -> (bool, bool) {
+        use super::transcript::Action;
+        let answer_drawn = rows.iter().any(|row| row.trim_start().starts_with(answer));
+        let tool_drawn = app.drawn.borrow().opens.iter().any(|(y, action)| {
+            let item = match *action {
+                Action::Item(item) | Action::Exploration(item) => item,
+                Action::Output(_) => return false,
+            };
+            matches!(app.transcript.items.get(item), Some(Item::Tool(_)))
+                && rows.get(usize::from(*y)).is_some_and(|row| {
+                    let row = row.trim_start();
+                    row.starts_with("◆ ") || row.starts_with("◈ ")
+                })
+        });
+        (answer_drawn, tool_drawn)
+    }
+
+    #[test]
+    fn a_screen_assertion_distinguishes_a_tool_and_an_answer_from_reasoning_and_prompt_echo() {
+        let mut app = a_turn(("codex", "Codex"));
+        let shown = screen(&mut app, 130, 34);
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "C'est 42."),
+            (true, true)
+        );
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "unwritten"),
+            (false, true)
+        );
+
+        app.transcript = Default::default();
+        app.transcript
+            .push(Item::User("Say ORCLI_SCREEN_READY.".into()));
+        app.transcript
+            .entries(&json!([{"role":"assistant", "content":[
+                {"type":"reasoning", "text":"a reasoning row"},
+                {"type":"text", "text":"Different final output"},
+            ]}]));
+        app.transcript.show_pending();
+        let shown = screen(&mut app, 130, 34);
+        assert!(has(&shown, "Say ORCLI_SCREEN_READY."));
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "ORCLI_SCREEN_READY"),
+            (false, false)
+        );
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "Different final output"),
+            (true, false)
+        );
+    }
+
+    /// The rendered answer and tool from one real turn through the chosen engine.
+    /// Run with `ORCLI_HARNESS`, `ORCLI_E2E_DATA` and `ORCLI_E2E_ENGINE`.
     #[test]
     #[ignore]
     fn a_real_turn_reaches_the_screen() {
-        let harness = real_harness();
-        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
-        let folder = tempfile::tempdir().unwrap();
-        let (tx, rx) = channel();
-        let events = tx.clone();
-        let daemon = Arc::new(
-            Daemon::start(&harness, &data, move |incoming| {
-                let _ = events.send(Msg::Daemon(incoming));
-            })
-            .unwrap(),
-        );
-        let mut app = App::new(
-            Some(daemon),
-            tx,
-            Settings {
-                folder: folder.path().to_owned(),
-                placement: Some("folder".into()),
-                mode: "auto".into(),
-                ..settings()
-            },
-        );
-        app.boot();
-        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(180);
-            while !done(app) {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                app.update(rx.recv_timeout(left).expect("the harness answers in time"));
-            }
-        };
-        wait(&mut app, &|app| {
-            app.settings.engine.is_some() && app.harness_version.is_some()
-        });
-        // As a user who types: the session has time to be prepared ahead, on a harness
-        // that prepares. The first message then runs on that very task.
-        let typed = std::time::Instant::now() + Duration::from_secs(4);
-        while let Ok(message) =
-            rx.recv_timeout(typed.saturating_duration_since(std::time::Instant::now()))
-        {
-            app.update(message);
-        }
-        let prepared = app.prepared.clone().map(|prepared| prepared.task);
-        println!("prepared ahead: {prepared:?}");
-        type_text(
-            &mut app,
+        let mut run = LiveTurn::start();
+        let prepared = run
+            .app
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.task.clone());
+        run.submit(
             "Écris hello.txt contenant bonjour, puis réponds uniquement par ORCLI_SCREEN_READY.",
         );
-        press(&mut app, KeyCode::Enter);
-        if prepared.is_some() {
-            assert_eq!(app.task, prepared);
+        if let Some(prepared) = prepared {
+            assert_eq!(run.app.task.as_deref(), Some(prepared.as_str()));
         }
-        wait(&mut app, &|app| !app.busy);
-        // The list of changes follows the end of the turn.
-        let _ = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map(|message| app.update(message));
-        app.transcript.show_pending();
-        let rows = screen(&mut app, 130, 34);
+        run.wait("tool and answer from a complete turn", |run| {
+            !run.app.busy && run.model_spoke
+        });
+        run.app.transcript.show_pending();
+        let rows = screen(&mut run.app, 130, 34);
+        let (answer, tool) = visible_turn_evidence(&run.app, &rows, "ORCLI_SCREEN_READY");
         assert!(
-            rows.iter()
-                .any(|row| row.trim_start().starts_with("ORCLI_SCREEN_READY")),
+            answer,
             "the model's final answer is missing from the conversation: {rows:#?}"
         );
-        assert!(rows.iter().any(|row| row.trim_start().starts_with("◆ ") || row.trim_start().starts_with("◈ ")),
-            "no tool step is visible in the conversation: {rows:#?}");
+        assert!(
+            tool,
+            "no tool step is visible in the conversation: {rows:#?}"
+        );
         assert_eq!(
-            std::fs::read_to_string(folder.path().join("hello.txt"))
+            std::fs::read_to_string(run.folder.path().join("hello.txt"))
                 .unwrap()
                 .trim(),
             "bonjour"
         );
-        assert!(app.transcript.tools() >= 1);
     }
 
     /// Run with `ORCLI_HARNESS`, `ORCLI_E2E_DATA` and `ORCLI_E2E_ENGINE`
