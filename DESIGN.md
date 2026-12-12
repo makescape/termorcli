@@ -513,6 +513,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `key what | key what`, wrapped: `/ search | f filter | r refresh | a add | i auth | Space
   enable/disable | x remove | Esc close`. What a key cannot do on the selected row is said in
   the footer.
+  The panel sends a server's management ID when the harness supplies it and uses it to
+  match settings, statuses and journaled tools. It displays the server's label throughout.
   The statuses are read again each second while it is open: `harness_mcp_statuses` in a
   session (each opening also reads the listing once for the rows' origins), else the listing
   (`harness_mcp_servers`) with the folder's project declarations, Not trusted until the user
@@ -531,7 +533,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   project's), which the harness does not edit, remembers the choice for this run of orcli
   and this folder (another folder neither shows nor sends it):
   the row says `[disabled for this session]`, and each start that creates a task names those
-  of its engine and folder in `mcpDisabled` (resolved by name and source as it is sent, never
+  of its engine and folder in `mcpDisabled` (resolved by reference and source, never
   another engine's declaration of the same name): the harness leaves them off from its first
   turn, the message going at once. A start in a folder of its own is the same session starting
   elsewhere: it sends the choices made for the session's folder, and the harness ignores a name
@@ -551,6 +553,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 
 ## Command line
 
+- **MCP** (`orcli mcp list [--json]`): lists declarations and their state without
+  exposing header or environment values. `mcp add <name> -- <command> [args]` or
+  `mcp add <name> --url <url>` adds a server. `mcp remove <name>`, `mcp enable <name>`
+  and `mcp disable <name>` change the harness's file. `mcp test <name>` probes the
+  configured server and lists its tools. Failed mutations and probes exit with an error.
 - **Session list** (`orcli sessions list [--all] [--json]`): lists the sessions of the current
   folder, or every folder under the selected data directory with `--all`. JSON is an array
   of objects with `id`, `folder`, `status` and `title`. Unavailable folders and titles are

@@ -51,9 +51,12 @@ orcli <command> [options]
   mcp list               The MCP servers of your file and of this folder, with their status (--json: raw)
   mcp add <name> [opts]  Add an MCP server to the harness's mcp.json. [opts]: --url URL
                          [--header name=value]... (remote), or [--env name=value]... -- command... (local)
+  mcp remove <name>      Remove an MCP server from the harness's file
+  mcp enable <name>      Enable an MCP server in the harness's file (disable turns it off)
+  mcp test <name>        Connect to an MCP server and list its tools
   mcp auth <name>        Sign in to an MCP server with OAuth: its page in the browser
   mcp logout <name>      Remove the OAuth credentials of an MCP server
-                         auth, logout: [--source claude|codex|opencode|user], the declaration of a
+                         auth, logout, test: [--source claude|codex|opencode|user], the declaration of a
                          name two agents declare differently (the source mcp list shows)
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <path>   Check the installed harness package or Bash binary (installers)
@@ -110,9 +113,12 @@ orcli <commande> [options]
   mcp list               Les serveurs MCP de ton fichier et de ce dossier, avec leur état (--json : brut)
   mcp add <nom> [opts]   Ajoute un serveur MCP au mcp.json du harness. [opts] : --url URL
                          [--header nom=valeur]... (distant), ou [--env nom=valeur]... -- commande... (local)
+  mcp remove <nom>       Retire un serveur MCP du fichier du harness
+  mcp enable <nom>       Active un serveur MCP dans le fichier du harness (disable le désactive)
+  mcp test <nom>         Se connecte à un serveur MCP et liste ses outils
   mcp auth <nom>         Se connecter à un serveur MCP par OAuth : sa page dans le navigateur
   mcp logout <nom>       Supprime les identifiants OAuth d’un serveur MCP
-                         auth, logout : [--source claude|codex|opencode|user], la déclaration d’un
+                         auth, logout, test : [--source claude|codex|opencode|user], la déclaration d’un
                          nom que deux agents déclarent différemment (la source qu’affiche mcp list)
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Vérifie le paquet du harness ou le binaire Bash (installeurs)
@@ -466,13 +472,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         )
         .to_owned());
     }
-    let signs = options.positional.len() >= 2
+    let chooses_source = options.positional.len() >= 2
         && options.positional[0] == "mcp"
-        && ["auth", "logout"].contains(&options.positional[1].as_str());
-    if options.source.is_some() && (!signs || options.print) {
+        && ["auth", "logout", "test"].contains(&options.positional[1].as_str());
+    if options.source.is_some() && (!chooses_source || options.print) {
         return Err(tr!(
-            "--source goes with mcp auth and mcp logout",
-            "--source va avec mcp auth et mcp logout"
+            "--source goes with mcp auth, mcp logout or mcp test",
+            "--source va avec mcp auth, mcp logout ou mcp test"
         )
         .to_owned());
     }
@@ -925,6 +931,47 @@ fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), Stri
     Ok(())
 }
 
+fn mcp_edit(options: &Options, name: &str, action: &str) -> Result<(), String> {
+    let (method, params) = match action {
+        "remove" => ("harness_mcp_remove", serde_json::json!({ "name": name })),
+        "enable" | "disable" => (
+            "harness_mcp_enable",
+            serde_json::json!({ "name": name, "enabled": action == "enable" }),
+        ),
+        _ => unreachable!("only MCP edit commands reach this handler"),
+    };
+    start_daemon(options)?.call(method, params)?;
+    Ok(())
+}
+
+fn mcp_test(options: &Options, name: &str) -> Result<(), String> {
+    let params = mcp::server_ref(name, options.source.as_deref());
+    let probe = start_daemon(options)?.call("harness_mcp_probe", params)?;
+    let (status, error) = mcp::status_of(&probe);
+    if status != "connected" {
+        return Err(error.map_or_else(
+            || {
+                trf!(
+                    "MCP probe ended with status {status}",
+                    "Le test MCP a renvoyé l’état {status}"
+                )
+            },
+            str::to_owned,
+        ));
+    }
+    let label = probe["name"].as_str().unwrap_or(name);
+    say(trf!(
+        "MCP server \"{label}\" connected",
+        "Serveur MCP « {label} » connecté"
+    ));
+    for tool in probe["tools"].as_array().into_iter().flatten() {
+        if let Some(name) = tool["name"].as_str() {
+            say(name);
+        }
+    }
+    Ok(())
+}
+
 /// `orcli mcp auth <name>`, `orcli mcp logout <name>`.
 fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
     let daemon = start_daemon(options)?;
@@ -1222,6 +1269,10 @@ fn main() -> ExitCode {
             let command: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();
             mcp_add(&options, name, &command)
         }
+        ["mcp", action @ ("remove" | "enable" | "disable"), name] => {
+            mcp_edit(&options, name, action)
+        }
+        ["mcp", "test", name] => mcp_test(&options, name),
         ["mcp", "auth", name] => mcp_auth(&options, name, false),
         ["mcp", "logout", name] => mcp_auth(&options, name, true),
         ["completions", shell] => completions::script(shell).map(say),
@@ -1383,7 +1434,7 @@ mod tests {
     /// `--source` names the declaration of `mcp auth` and `mcp logout`, among the harness's
     /// four sources; anywhere else it is refused.
     #[test]
-    fn source_goes_with_mcp_auth_and_logout_only() {
+    fn source_goes_with_mcp_auth_logout_and_test() {
         let words = |words: &[&str]| {
             words
                 .iter()
@@ -1391,7 +1442,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for source in mcp::SOURCES {
-            for command in ["auth", "logout"] {
+            for command in ["auth", "logout", "test"] {
                 let options = parse(words(&["mcp", command, "both", "--source", source])).unwrap();
                 assert_eq!(options.source.as_deref(), Some(source));
                 assert_eq!(options.positional, ["mcp", command, "both"]);

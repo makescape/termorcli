@@ -377,7 +377,7 @@ pub enum Call {
     /// That server added to the harness's own file (`harness_mcp_add`).
     McpAdd(String),
     /// That server removed from the harness's own file (`harness_mcp_remove`).
-    McpRemove(String),
+    McpRemove(String, String),
     /// The OAuth sign-in of the MCP server of the box of that attempt (`harness_mcp_login`).
     McpLogin(u32),
     /// Where the OAuth sign-in waiting stands, after a poll or a pasted address.
@@ -6596,7 +6596,7 @@ impl App {
                 | Call::McpProbe(..)
                 | Call::McpEnable { .. }
                 | Call::McpAdd(_)
-                | Call::McpRemove(_)
+                | Call::McpRemove(..)
                 | Call::McpLogin(_)
                 | Call::McpLoginState(_)
                 | Call::McpLoginCancel),
@@ -10159,13 +10159,17 @@ impl App {
         // A screen too small for a row of the panel sends nothing: its confirmation and
         // its line of `a` wait for a screen that shows them.
         let hidden = self.mcps.panel.hidden.get();
-        if let Some(name) = self.mcps.panel.removing.clone() {
+        if let Some((reference, label)) = self.mcps.panel.removing.clone() {
             match action {
                 Some(KeyAction::Submit) if hidden => {}
                 Some(KeyAction::Submit) => {
                     self.mcps.panel.removing = None;
-                    let params = json!({ "name": name });
-                    self.call(Call::McpRemove(name), "harness_mcp_remove", params);
+                    let params = json!({ "name": reference });
+                    self.call(
+                        Call::McpRemove(reference, label),
+                        "harness_mcp_remove",
+                        params,
+                    );
                 }
                 Some(KeyAction::Cancel) => self.mcps.panel.removing = None,
                 _ => {}
@@ -10238,13 +10242,13 @@ impl App {
                 _ => self.flash(tr!("select a server first", "choisis d’abord un serveur")),
             };
         };
-        let name = server.name.clone();
+        let reference = server.reference().to_owned();
         use mcp_panel::Act;
         let act = match key {
             // In a session, the statuses again; before it, this server probed again.
             'r' if session => return self.reload_mcps(),
             'r' if status == "connecting" => Act::Nothing,
-            'r' => return self.mcp_switch(&name, false),
+            'r' => return self.mcp_switch(&reference, false),
             'i' => mcp_panel::auth(&server, &status),
             ' ' => mcp_panel::space(&server, &status, session),
             _ => mcp_panel::remove(&server, &status),
@@ -10252,21 +10256,21 @@ impl App {
         match act {
             Act::Nothing => {}
             Act::Refuse(said) => self.flash(said),
-            Act::SignIn => self.mcp_sign_in(&name, server.user_source()),
+            Act::SignIn => self.mcp_sign_in(&reference, &server.name, server.user_source()),
             Act::Connect => {
                 let deferred = (self.settings.folder.clone(), server.key());
                 self.mcps.deferred.remove(&deferred);
-                self.mcp_switch(&name, false);
+                self.mcp_switch(&reference, false);
             }
-            Act::Disconnect => self.mcp_switch(&name, true),
+            Act::Disconnect => self.mcp_switch(&reference, true),
             Act::Enable(enabled) => {
-                self.mcps.busy.insert(name.clone());
-                let params = json!({ "name": name, "enabled": enabled });
+                self.mcps.busy.insert(reference.clone());
+                let params = json!({ "name": reference, "enabled": enabled });
                 let (opening, scope) = (self.mcps.opening, self.mcp_scope());
                 let call = Call::McpEnable {
                     opening,
                     scope,
-                    name,
+                    name: reference,
                     enabled,
                 };
                 self.call(call, "harness_mcp_enable", params);
@@ -10279,7 +10283,7 @@ impl App {
                 let deferred = (self.settings.folder.clone(), server.key());
                 self.mcps.deferred.remove(&deferred);
             }
-            Act::Remove => self.mcps.panel.removing = Some(name),
+            Act::Remove => self.mcps.panel.removing = Some((reference, server.name)),
         }
     }
 
@@ -10306,7 +10310,7 @@ impl App {
                 .servers
                 .iter()
                 .flatten()
-                .find(|server| server.name == name)
+                .find(|server| server.reference() == name)
                 .and_then(|server| server.user_source().map(str::to_owned));
             // A project's declaration: the harness probes only the user's sources.
             return match source {
@@ -10356,9 +10360,9 @@ impl App {
     /// The OAuth sign-in of server `name`: its box opens at once, its page once the harness
     /// gives it. A sign-in still waiting stops first. Before the task, the declaration of
     /// `source`; with one, none: the harness refuses a source with `taskId`.
-    fn mcp_sign_in(&mut self, name: &str, source: Option<&str>) {
+    fn mcp_sign_in(&mut self, name: &str, label: &str, source: Option<&str>) {
         self.cancel_mcp_login();
-        let mut sign_in = SignIn::new(name, name, SignInKind::Mcp);
+        let mut sign_in = SignIn::new(name, label, SignInKind::Mcp);
         self.sign_ins += 1;
         sign_in.attempt = self.sign_ins;
         self.dialog = Some(Dialog::SignIn(sign_in));
@@ -10477,7 +10481,7 @@ impl App {
                 self.mcps.origins = rows
                     .into_iter()
                     .filter_map(Server::read)
-                    .map(|server| (server.name.clone(), server))
+                    .map(|server| (server.reference().to_owned(), server))
                     .collect();
                 let read_for = (self.settings.engine.clone(), self.settings.folder.clone());
                 self.mcps.origins_for = Some(read_for);
@@ -10541,7 +10545,7 @@ impl App {
                         if listing {
                             self.mcps.origins = servers
                                 .iter()
-                                .map(|server| (server.name.clone(), server.clone()))
+                                .map(|server| (server.reference().to_owned(), server.clone()))
                                 .collect();
                             let read_for =
                                 (self.settings.engine.clone(), self.settings.folder.clone());
@@ -10556,8 +10560,16 @@ impl App {
                                 _ => *server = self.mcps.with_origin(server.clone()),
                             }
                         }
-                        servers.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
-                        servers.dedup_by(|a, b| (&a.name, &a.source) == (&b.name, &b.source));
+                        servers.sort_by(|a, b| {
+                            (&a.name, &a.source, a.reference()).cmp(&(
+                                &b.name,
+                                &b.source,
+                                b.reference(),
+                            ))
+                        });
+                        servers.dedup_by(|a, b| {
+                            a.reference() == b.reference() && a.source == b.source
+                        });
                         // Once per opening, before the task: every server the harness may
                         // start, a few at a time; never one turned off or not trusted.
                         // One asked by `r` meanwhile stays first, and none goes twice.
@@ -10571,7 +10583,7 @@ impl App {
                                 })
                                 .filter_map(|server| {
                                     let source = server.user_source()?;
-                                    Some((server.name.clone(), Some(source.to_owned())))
+                                    Some((server.reference().to_owned(), Some(source.to_owned())))
                                 })
                                 .filter(|key| {
                                     !mcps.queue.contains(key) && !mcps.probing.contains(key)
@@ -10603,7 +10615,7 @@ impl App {
                             .servers
                             .iter_mut()
                             .flatten()
-                            .find(|server| server.name == name)
+                            .find(|server| server.reference() == name)
                         {
                             server.status = status.to_owned();
                             server.error = error.map(str::to_owned);
@@ -10690,19 +10702,19 @@ impl App {
                 ));
                 self.reload_mcps();
             }
-            (Call::McpRemove(name), Ok(_)) => {
+            (Call::McpRemove(reference, name), Ok(_)) => {
                 self.toast(trf!(
                     "MCP server \"{name}\" removed",
                     "Serveur MCP « {name} » retiré"
                 ));
-                let key = (name, Some("user".to_owned()));
+                let key = (reference, Some("user".to_owned()));
                 if let Some(servers) = &mut self.mcps.servers {
                     servers.retain(|server| server.key() != key);
                 }
                 self.mcps.probed.remove(&key);
                 self.mcps.queue.retain(|queued| *queued != key);
             }
-            (Call::McpAdd(_) | Call::McpRemove(_), Err(error)) => self.flash(error),
+            (Call::McpAdd(_) | Call::McpRemove(..), Err(error)) => self.flash(error),
             (Call::McpLogin(attempt), result) => {
                 if self
                     .mcps
@@ -18698,6 +18710,51 @@ mod tests {
         app.update(Msg::Reply(Call::McpStatuses(opening), Ok(listing)));
     }
 
+    #[test]
+    fn mcps_sends_the_id_for_a_masked_label_and_shows_probe_errors() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let id = "mcp:0000000000000000000000000000000000000001";
+        let label = "[secret expurgé]";
+        mcp_listed(
+            &mut app,
+            json!([{
+                "id": id, "name": label, "source": "user", "status": { "status": "pending" },
+            }]),
+        );
+        assert_eq!(
+            calls_of(&app, "harness_mcp_probe"),
+            [json!({"name": id, "source": "user"})]
+        );
+        app.update(Msg::Reply(
+            Call::McpProbe(app.mcps.opening, (id.into(), Some("user".into()))),
+            Err("synthetic MCP probe failed".into()),
+        ));
+        assert_eq!(
+            app.mcps.servers.as_ref().unwrap()[0].error.as_deref(),
+            Some("synthetic MCP probe failed")
+        );
+        select_mcp(&mut app, label);
+        mcp_press(&mut app, ' ');
+        assert_eq!(
+            calls_of(&app, "harness_mcp_enable"),
+            [json!({"name": id, "enabled": false})]
+        );
+        app.update(Msg::Reply(
+            Call::McpEnable {
+                opening: app.mcps.opening,
+                scope: app.mcp_scope(),
+                name: id.into(),
+                enabled: false,
+            },
+            Ok(Value::Null),
+        ));
+        mcp_press(&mut app, 'x');
+        assert_eq!(app.mcps.panel.removing.as_ref().unwrap().1, label);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_mcp_remove"), [json!({"name": id})]);
+    }
+
     /// Space before the session: a server of the harness's own file is switched in that
     /// file; another file's is turned off for this run, said on its row, and named in the
     /// task's start (`mcpDisabled`) for the harness to leave off. In the session Space
@@ -18820,7 +18877,14 @@ mod tests {
             .contains("ne modifie pas ce fichier"));
         select_mcp(&mut app, "own");
         mcp_press(&mut app, 'x');
-        assert_eq!(app.mcps.panel.removing.as_deref(), Some("own"));
+        assert_eq!(
+            app.mcps
+                .panel
+                .removing
+                .as_ref()
+                .map(|(_, label)| label.as_str()),
+            Some("own")
+        );
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(calls_of(&app, "harness_mcp_remove").is_empty());
         mcp_press(&mut app, 'x');
@@ -18829,7 +18893,10 @@ mod tests {
             calls_of(&app, "harness_mcp_remove"),
             [json!({ "name": "own" })]
         );
-        app.update(Msg::Reply(Call::McpRemove("own".into()), Ok(Value::Null)));
+        app.update(Msg::Reply(
+            Call::McpRemove("own".into(), "own".into()),
+            Ok(Value::Null),
+        ));
         assert_eq!(mcp_rows(&mut app), ["notion | désactivé · claude"]);
         mcp_press(&mut app, 'a');
         type_text(&mut app, "web --url nowhere");
@@ -19199,7 +19266,14 @@ mod tests {
         app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(probe)));
         // Nor its confirmation of `x`, nor its line of `a`, while no row shows.
         mcp_press(&mut app, 'x');
-        assert_eq!(app.mcps.panel.removing.as_deref(), Some("own"));
+        assert_eq!(
+            app.mcps
+                .panel
+                .removing
+                .as_ref()
+                .map(|(_, label)| label.as_str()),
+            Some("own")
+        );
         draw(&mut app, 40, 4);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(calls_of(&app, "harness_mcp_remove").is_empty());

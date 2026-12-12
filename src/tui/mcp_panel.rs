@@ -18,7 +18,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-/// A server before the task: its name and its source. A name may be declared by a source
+/// A server before the task: its management reference and its source. A name may be declared by a source
 /// the rows no longer show (another engine's), so a probe and its answer go by both.
 pub type McpKey = (String, Option<String>);
 
@@ -40,6 +40,7 @@ pub struct Tool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Server {
     pub name: String,
+    id: Option<String>,
     pub source: Option<String>,
     pub status: String,
     pub error: Option<String>,
@@ -53,7 +54,11 @@ pub struct Server {
 
 impl Server {
     pub fn key(&self) -> McpKey {
-        (self.name.clone(), self.source.clone())
+        (self.reference().to_owned(), self.source.clone())
+    }
+
+    pub fn reference(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.name)
     }
 
     /// The source a probe or a sign-in outside a task names: one of the harness's four.
@@ -69,6 +74,7 @@ impl Server {
         let source = row["source"].as_str().filter(|source| !source.is_empty());
         Some(Self {
             name: row["name"].as_str()?.to_owned(),
+            id: row["id"].as_str().map(str::to_owned),
             source: source.map(str::to_owned),
             status: status.to_owned(),
             error: error.map(str::to_owned),
@@ -133,9 +139,19 @@ pub fn journal_tools(events: &Value) -> HashMap<String, Vec<Tool>> {
     // ...then, for a server with none, the newest listing that has its tools.
     for event in events().filter(|event| event["kind"] == "mcp.servers") {
         for server in event["payload"]["servers"].as_array().into_iter().flatten() {
-            let tools = tool_list(&server["tools"]).filter(|tools| !tools.is_empty());
-            if let (Some(name), Some(tools)) = (server["name"].as_str(), tools) {
-                found.entry(name.to_owned()).or_insert(tools);
+            let Some(reference) = crate::mcp::reference_of(server) else {
+                continue;
+            };
+            // Ordinary names may still key a tool result. Give its ID that same result
+            // ahead of any tools from the settings event.
+            let by_name = server["name"]
+                .as_str()
+                .and_then(|name| found.get(name))
+                .cloned();
+            if let Some(tools) =
+                by_name.or_else(|| tool_list(&server["tools"]).filter(|tools| !tools.is_empty()))
+            {
+                found.entry(reference.to_owned()).or_insert(tools);
             }
         }
     }
@@ -200,7 +216,7 @@ pub struct Mcps {
     /// The tools each probe of this run found, shown in a session too, where the harness
     /// gives no list.
     pub found: HashMap<McpKey, Vec<Tool>>,
-    /// The tools the session's journal lists, by server name ([`journal_tools`]).
+    /// The tools the session's journal lists, by server reference ([`journal_tools`]).
     pub journaled: HashMap<String, Vec<Tool>>,
     /// The listing's rows of the engine by name, for the origin of a session's servers.
     pub origins: HashMap<String, Server>,
@@ -223,7 +239,7 @@ impl Mcps {
     /// The status a row shows: `connecting` while orcli connects or probes it,
     /// `deferred` before the session for one turned off for this run.
     pub fn shown<'a>(&'a self, server: &'a Server, session: bool) -> &'a str {
-        if self.busy.contains(&server.name) || self.probing.contains(&server.key()) {
+        if self.busy.contains(server.reference()) || self.probing.contains(&server.key()) {
             "connecting"
         } else if !session && self.is_deferred(&server.key()) {
             "deferred"
@@ -241,13 +257,16 @@ impl Mcps {
 
     /// A session's server with what the listing and the probes said of its name.
     pub fn with_origin(&self, mut server: Server) -> Server {
-        if let Some(origin) = self.origins.get(&server.name) {
+        if let Some(origin) = self.origins.get(server.reference()) {
             server.source.clone_from(&origin.source);
             server.file.clone_from(&origin.file);
             server.remote = origin.remote;
         }
         // What the session listed first, else what a probe of this run found.
-        let journaled = self.journaled.get(&server.name);
+        let journaled = self
+            .journaled
+            .get(server.reference())
+            .or_else(|| self.journaled.get(&server.name));
         server.tools = journaled.or_else(|| self.found.get(&server.key())).cloned();
         server
     }
@@ -609,7 +628,7 @@ pub struct Panel {
     /// The line of `a` and why it was refused.
     pub adding: Option<(Editor, Option<String>)>,
     /// The server `x` asks to remove, waiting for its confirmation.
-    pub removing: Option<String>,
+    pub removing: Option<(String, String)>,
     /// The first row in view, kept from one frame to the next.
     first: Cell<usize>,
     /// The columns the last frame cut the detail lines to.
@@ -1315,6 +1334,29 @@ mod tests {
         assert_eq!(place(screen, main, Some(composer)), Rect::new(2, 2, 96, 22));
         let low = Rect::new(2, 8, 96, 3);
         assert_eq!(place(screen, main, Some(low)), Rect::new(2, 0, 96, 30));
+    }
+
+    #[test]
+    fn masked_server_rows_keep_distinct_ids_and_find_their_journaled_tools() {
+        let a = "mcp:0000000000000000000000000000000000000001";
+        let b = "mcp:0000000000000000000000000000000000000002";
+        let row = |id| json!({ "id": id, "name": "[secret expurgé]" });
+        let (first, second) = (
+            Server::read(&row(a)).unwrap(),
+            Server::read(&row(b)).unwrap(),
+        );
+        assert_ne!(first.key(), second.key());
+        let journal = json!([
+            { "kind": "host.result", "payload": { "method": "mcp.tools", "ok": true,
+                "result": { (a): [{ "name": "search" }] } } },
+            { "kind": "mcp.servers", "payload": { "servers": [
+                { "id": b, "name": "[secret expurgé]", "tools": ["fetch"] },
+            ] } },
+        ]);
+        let mut mcps = mcps(Vec::new());
+        mcps.journaled = journal_tools(&journal);
+        assert_eq!(mcps.with_origin(first).tools.unwrap()[0].name, "search");
+        assert_eq!(mcps.with_origin(second).tools.unwrap()[0].name, "fetch");
     }
 
     /// In a session, the tools come from its journal: the newest `mcp.tools` result of a

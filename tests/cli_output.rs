@@ -3,6 +3,7 @@
 //! socket, where orcli looks for its shared daemon.
 #![cfg(unix)]
 
+use serde_json::{json, Value};
 use std::process::{Command, Stdio};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
@@ -213,7 +214,22 @@ while IFS= read -r line; do
             esac
             ;;
         *'"method":"harness_mcp_add"'*) printf '%s\n' "$line" > mcp_add.json; result=null ;;
-        *'"method":"harness_mcp_servers"'*) result='{"file":"/data/mcp.json","servers":[]}' ;;
+        *'"method":"harness_mcp_servers"'*)
+            if [ -f mcp_fixture.json ]; then
+                result="$(cat mcp_fixture.json)"
+            else
+                result='{"file":"/data/mcp.json","servers":[]}'
+            fi
+            ;;
+        *'"method":"harness_mcp_remove"'*|*'"method":"harness_mcp_enable"'*|*'"method":"harness_mcp_probe"'*)
+            printf '%s\n' "$line" >> mcp_calls.log
+            case "$line" in
+                *'"name":"absent"'*) printf '{"id":%s,"error":"no server absent"}\n' "$id"; continue ;;
+                *'"name":"failing"'*) result='{"name":"failing","status":{"status":"failed","error":"synthetic probe refused"}}' ;;
+                *harness_mcp_probe*) result='{"name":"srv","status":{"status":"connected"},"tools":[{"name":"search"}]}' ;;
+                *) result=null ;;
+            esac
+            ;;
         *'"method":"harness_mcp_login"'*|*'"method":"harness_mcp_login_status"'*)
             case "$line" in
                 *login_status*) printf 'asked\n' >> status.log ;;
@@ -1145,6 +1161,123 @@ fn mcp_add_keeps_orcli_options_after_the_double_dash_for_the_server() {
         sent.contains(r#""command":["tool","--lang","de","--profile","p","--help"]"#),
         "{sent}"
     );
+}
+
+#[test]
+fn mcp_cli_actions_reach_the_daemon_and_propagate_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        cli_with_daemon(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for action in ["remove", "enable", "disable", "test"] {
+        let output = run(&["mcp", action, "srv"]);
+        assert!(
+            output.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if action == "test" {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("search"));
+        }
+    }
+    let log = std::fs::read_to_string(dir.path().join("mcp_calls.log")).unwrap();
+    let calls = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(calls[0]["method"], "harness_mcp_remove");
+    assert_eq!(calls[1]["method"], "harness_mcp_enable");
+    assert_eq!(
+        calls[1]["params"],
+        json!({ "name": "srv", "enabled": true })
+    );
+    assert_eq!(calls[2]["method"], "harness_mcp_enable");
+    assert_eq!(
+        calls[2]["params"],
+        json!({ "name": "srv", "enabled": false })
+    );
+    assert_eq!(calls[3]["method"], "harness_mcp_probe");
+    assert_eq!(calls[3]["params"], json!({ "name": "srv" }));
+    for (action, name, reason) in [
+        ("remove", "absent", "no server absent"),
+        ("test", "failing", "synthetic probe refused"),
+    ] {
+        let output = run(&["mcp", action, name]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+    }
+}
+
+#[test]
+fn mcp_remote_add_and_lists_only_print_credential_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        cli_with_daemon(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    std::fs::write(dir.path().join("mcp_fixture.json"), json!({
+        "file": "/data/mcp.json",
+        "servers": [{
+            "name": "srv", "transport": "http", "source": "user", "target": "https://example.test/mcp",
+            "status": { "status": "pending" }, "headers": ["Authorization"], "env": ["API_KEY"],
+        }],
+    }).to_string()).unwrap();
+    let added = run(&[
+        "mcp",
+        "add",
+        "srv",
+        "--url",
+        "https://example.test/mcp",
+        "--header",
+        "Authorization=fake-header-value",
+    ]);
+    assert!(added.status.success());
+    let sent: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("mcp_add.json")).unwrap())
+            .unwrap();
+    assert_eq!(sent["params"]["config"]["type"], "remote");
+    assert_eq!(
+        sent["params"]["config"]["headers"]["Authorization"],
+        "fake-header-value"
+    );
+    let local = run(&[
+        "mcp",
+        "add",
+        "srv",
+        "--env",
+        "API_KEY=fake-env-value",
+        "--",
+        "synthetic-tool",
+    ]);
+    assert!(local.status.success());
+    let sent: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("mcp_add.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        sent["params"]["config"]["environment"]["API_KEY"],
+        "fake-env-value"
+    );
+    for output in [
+        added,
+        local,
+        run(&["mcp", "list"]),
+        run(&["mcp", "list", "--json"]),
+    ] {
+        assert!(output.status.success());
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(shown.contains("srv"));
+        let error = String::from_utf8_lossy(&output.stderr);
+        for value in ["fake-header-value", "fake-env-value"] {
+            assert!(!shown.contains(value) && !error.contains(value));
+        }
+    }
 }
 
 /// `mcp auth` whose output closed (`| head -n 0`) cancels its login before it ends.

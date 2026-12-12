@@ -30,6 +30,11 @@ pub fn for_engine(server: &Value, agents: Agents) -> bool {
     }
 }
 
+/// The management ID supplied by the harness, or a historical row's name.
+pub fn reference_of(server: &Value) -> Option<&str> {
+    server["id"].as_str().or_else(|| server["name"].as_str())
+}
+
 /// The servers of a listing (`harness_mcp_servers`) `agents` keeps ([`for_engine`]) for the folder whose project is `project` (`harness_project_trust`),
 /// sorted by name then source: a trusted declaration of the project replaces the user's
 /// servers of the same name, one not trusted only fills a name the user's files leave
@@ -47,13 +52,16 @@ pub fn folder_servers<'a>(
         .filter(|server| server["name"].is_string() && for_engine(server, agents))
         .collect();
     for server in declared {
-        let Some(name) = server["name"].as_str() else {
+        let Some(reference) = reference_of(server) else {
             continue;
         };
         if server["trusted"] != false {
-            servers.retain(|known| known["name"] != name);
+            servers.retain(|known| reference_of(known) != Some(reference));
             servers.push(server);
-        } else if !servers.iter().any(|known| known["name"] == name) {
+        } else if !servers
+            .iter()
+            .any(|known| reference_of(known) == Some(reference))
+        {
             servers.push(server);
         }
     }

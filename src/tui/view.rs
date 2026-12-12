@@ -279,7 +279,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
                     tr!("Add an MCP server", "Ajouter un serveur MCP"),
                     tr!("add", "ajouter"),
                 );
-            } else if let Some(name) = &panel.removing {
+            } else if let Some((_, name)) = &panel.removing {
                 let message = trf!(
                     "Remove {name} from the harness's own file?",
                     "Retirer {name} du fichier propre au harness ?"
