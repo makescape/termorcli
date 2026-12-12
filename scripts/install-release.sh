@@ -18,6 +18,29 @@ set -euo pipefail
 t() { if [ "${ORCLI_LANG:-}" = fr ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 step() { printf '\033[33m==> %s\033[0m\n' "$1"; }
 fail() { printf '%s%s\n' "$(t 'error: ' 'erreur : ')" "$1" >&2; exit 1; }
+usage() {
+    if [ "${ORCLI_LANG:-}" = fr ]; then
+        cat <<'EOF'
+Installe orcli et son harness sur Linux x86_64 ou macOS Apple Silicon, sans Rust.
+  bash install.sh [--version <tag>] [--home <dossier>] [--no-link]
+  --version <tag>   Version publiée à installer (par défaut, la dernière stable).
+  --home <dossier>  Dossier d’installation (aussi ORCLI_HOME).
+  --no-link         Ne crée pas le lien ~/.local/bin/orcli.
+Le script vérifie les empreintes des fichiers avant de remplacer la version installée.
+Sous Windows x64, utilise install.ps1 fourni avec la version publiée.
+EOF
+    else
+        cat <<'EOF'
+Install orcli and its harness on Linux x86_64 or Apple Silicon macOS without Rust.
+  bash install.sh [--version <tag>] [--home <dir>] [--no-link]
+  --version <tag>   Release to install (defaults to the latest stable release).
+  --home <dir>      Installation folder (also ORCLI_HOME).
+  --no-link         Do not create the ~/.local/bin/orcli link.
+The installer checks file digests before replacing the installed version.
+On Windows x64, use install.ps1 from the release.
+EOF
+    fi
+}
 
 repo="https://github.com/makescape/orcli/releases"
 tag="" home="${ORCLI_HOME:-}" link=1
@@ -26,7 +49,7 @@ while [ $# -gt 0 ]; do
         --version) [ $# -ge 2 ] || fail "$(t "--version expects a tag" "--version attend un tag")"; tag="$2"; shift 2 ;;
         --home) [ $# -ge 2 ] || fail "$(t "--home expects a folder" "--home attend un dossier")"; home="$2"; shift 2 ;;
         --no-link) link=0; shift ;;
-        -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]:-$0}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
         *) fail "$(t "unknown option: $1 (see --help)" "option inconnue : $1 (voir --help)")" ;;
     esac
 done

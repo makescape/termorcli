@@ -9,7 +9,8 @@
 param(
     [string]$Version,
     [string]$OrcliHome = $env:ORCLI_HOME,
-    [switch]$NoPath
+    [switch]$NoPath,
+    [Alias("h")] [switch]$Help
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,25 @@ $ErrorActionPreference = 'Stop'
 function Localized([string]$English, [string]$French) {
     if ($env:ORCLI_LANG -eq 'fr') { return $French }
     return $English
+}
+
+if ($Help) {
+    $english = @'
+Install orcli and its harness on Windows x64 without Rust.
+  install.cmd [-Version <tag>] [-OrcliHome <folder>] [-NoPath]
+  -Version <tag>       Release to install (defaults to the latest stable release).
+  -OrcliHome <folder>  Installation folder (also ORCLI_HOME).
+  -NoPath              Keep the user and terminal PATH.
+'@
+    $french = @'
+Installe orcli et son harness sous Windows x64 sans Rust.
+  install.cmd [-Version <tag>] [-OrcliHome <dossier>] [-NoPath]
+  -Version <tag>        Version publiée à installer (par défaut, la dernière stable).
+  -OrcliHome <dossier>  Dossier d’installation (aussi ORCLI_HOME).
+  -NoPath               Conserve le PATH de l’utilisateur et du terminal.
+'@
+    Write-Output (Localized $english $french)
+    return
 }
 
 if ((Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1).Architecture -ne 9) {

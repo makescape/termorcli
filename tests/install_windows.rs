@@ -169,17 +169,33 @@ exit /b %ERRORLEVEL%
         let retried = run("en", protocol);
         assert!(retried.status.success(), "{retried:?}");
         assert_ne!(fs::read(current).unwrap(), original_pointer);
+        // The published launcher has the same name but a different sibling script.
+        let release = dir.path().join("release");
+        fs::create_dir(&release).unwrap();
+        let published = release.join("install.cmd");
+        fs::copy(source.join("install.cmd"), &published).unwrap();
+        fs::copy(
+            source.join("install-release.ps1"),
+            release.join("install.ps1"),
+        )
+        .unwrap();
+        let unused = dir.path().join("help must not install");
         for (locale, expected) in [
             ("en", "Install orcli and its harness"),
             ("fr", "Installe orcli et son harness"),
         ] {
-            let help = Command::new(&cmd)
-                .arg("--help")
-                .env("ORCLI_LANG", locale)
-                .output()
-                .unwrap();
-            assert!(help.status.success(), "{help:?}");
-            assert!(String::from_utf8_lossy(&help.stdout).contains(expected));
+            for launcher in [&cmd, &published] {
+                let help = Command::new(launcher)
+                    .arg("--help")
+                    .env("ORCLI_LANG", locale)
+                    .env("ORCLI_HOME", &unused)
+                    .env("ORCLI_RELEASE_URL", "file:///missing-release-fixture")
+                    .output()
+                    .unwrap();
+                assert!(help.status.success(), "{help:?}");
+                assert!(String::from_utf8_lossy(&help.stdout).contains(expected));
+                assert!(!unused.exists());
+            }
         }
         verify_path_update(dir.path(), &root.join("scripts/install.ps1"));
     }

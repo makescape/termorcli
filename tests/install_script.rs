@@ -442,7 +442,7 @@ fn the_scripts_speak_english_by_default_and_french_when_asked() {
         let said = [output.stdout, output.stderr].concat();
         (output.status.success(), String::from_utf8(said).unwrap())
     };
-    for script in ["install.sh", "uninstall.sh"] {
+    for script in ["install.sh", "install-release.sh", "uninstall.sh"] {
         let (ok, english) = run(script, "--nope", None);
         assert!(
             !ok && english.starts_with("error: unknown option: --nope (see --help)"),
