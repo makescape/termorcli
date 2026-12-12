@@ -1014,42 +1014,58 @@ fn configuration_errors_name_the_path_and_key_shown_by_help_and_doctor() {
     use serde_json::{json, Value};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    for (file, profile, expected) in [
-        (r#"{"unknown": true}"#, "planning", "unknown: unknown key"),
-        (r#"{"mode": 1}"#, "planning", "mode: expected a string"),
+    for (file, profile, english, french) in [
+        (
+            r#"{"unknown": true}"#,
+            "planning",
+            "unknown: unknown key",
+            "unknown : clé inconnue",
+        ),
+        (
+            r#"{"mode": 1}"#,
+            "planning",
+            "mode: expected a string",
+            "mode : chaîne attendue",
+        ),
         (
             r#"{"profiles":{"planning":{"effort":true}}}"#,
             "planning",
             "profiles.planning.effort: expected a string",
+            "profiles.planning.effort : chaîne attendue",
         ),
         (
             r#"{"profiles":null}"#,
             "planning",
             "profiles: expected an object",
+            "profiles : objet attendu",
         ),
         (
             r#"{"mode":"invalid"}"#,
             "planning",
             "mode: expected one of plan, auto, full",
+            "mode : valeurs attendues : plan, auto, full",
         ),
         (
             r#"{"profiles":{}}"#,
             "missing",
             "profiles.missing: unknown profile",
+            "profiles.missing : profil inconnu",
         ),
     ] {
         std::fs::write(&path, file).unwrap();
-        let output = print_cli(dir.path())
-            .args(["--profile", profile, "Salut"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(&format!("{}: {expected}", path.display())),
-            "{stderr}"
-        );
+        for (language, punctuation, expected) in [("en", ":", english), ("fr", " :", french)] {
+            let output = print_cli(dir.path())
+                .args(["--lang", language, "--profile", profile, "Salut"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("{}{punctuation} {expected}", path.display())),
+                "{stderr}"
+            );
+        }
     }
 
     std::fs::write(&path, r#"{"lang":"fr"}"#).unwrap();
@@ -1101,14 +1117,21 @@ fn an_answer_file_preserves_stdout_and_a_write_failure_exits_after_the_turn() {
         "réponse finale".as_bytes()
     );
 
-    let output = print_cli(dir.path())
-        .args(["--output", "absent/answer.txt", "Salut"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert_eq!(output.stdout, b"bonjour\n");
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("could not write the answer to absent/answer.txt"));
+    for (language, expected) in [
+        ("en", "could not write the answer to absent/answer.txt"),
+        (
+            "fr",
+            "impossible d’écrire la réponse dans absent/answer.txt",
+        ),
+    ] {
+        let output = print_cli(dir.path())
+            .args(["--lang", language, "--output", "absent/answer.txt", "Salut"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"bonjour\n");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
 }
 
 #[test]

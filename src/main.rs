@@ -1209,13 +1209,7 @@ fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
 }
 
 fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
-    if !options.extra_directories.is_empty() {
-        return Err(tr!(
-            "--add-dir is currently available in print mode (-p)",
-            "--add-dir est actuellement disponible en mode sans interface (-p)"
-        )
-        .to_owned());
-    }
+    let extra_directories = extra_directories(options)?;
     let endpoint = endpoint(options)?;
     let mode = session_mode(options, endpoint.kind())?;
     let engine = match (endpoint.kind(), options.engine.as_deref()) {
@@ -1254,6 +1248,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
         },
         options.initial_prompt.as_deref(),
         options.fork,
+        extra_directories,
     )
 }
 

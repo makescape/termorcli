@@ -224,22 +224,31 @@ mod tests {
     fn a_call_gives_up_at_its_limit_while_a_write_is_stuck() {
         let client = Arc::new(Client::new(Stuck));
         let (tx, answers) = mpsc::channel();
-        for _ in 0..2 {
+        use crate::i18n::{with, Lang};
+        for language in [Lang::En, Lang::Fr] {
             let (client, tx) = (Arc::clone(&client), tx.clone());
             std::thread::spawn(move || {
-                let _ =
-                    tx.send(client.call("harness_status", Value::Null, Duration::from_millis(50)));
+                let answer = with(language, || {
+                    client.call("harness_status", Value::Null, Duration::from_millis(50))
+                });
+                let _ = tx.send(answer.unwrap_err());
             });
         }
-        for _ in 0..2 {
-            let answer = answers
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the call outlived its limit");
-            assert_eq!(
-                answer.unwrap_err(),
-                "le daemon orcharness-kerneld n’a pas répondu"
-            );
-        }
+        let mut errors: Vec<_> = (0..2)
+            .map(|_| {
+                answers
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the call outlived its limit")
+            })
+            .collect();
+        errors.sort();
+        assert_eq!(
+            errors,
+            [
+                "le daemon orcharness-kerneld n’a pas répondu",
+                "the orcharness-kerneld daemon did not answer",
+            ]
+        );
         assert!(lock(&client.pending).is_empty());
     }
 
@@ -279,24 +288,38 @@ mod tests {
 
     #[test]
     fn an_answer_without_a_result_is_no_null_result() {
-        let client = Arc::new(Client::new(std::io::sink()));
-        let (a, missing) = pending_call(&client, "harness_login_device_code");
-        let (b, null) = pending_call(&client, "harness_login_device_code");
-        let lines = format!("{{\"id\":{a}}}\n{{\"id\":{b},\"result\":null}}\n");
-        client.read(lines.as_bytes(), |_| {});
-        assert_eq!(
-            missing.join().unwrap(),
-            Err("le harness a répondu sans résultat".into())
-        );
-        assert_eq!(null.join().unwrap(), Ok(Value::Null));
+        for (language, expected) in [
+            (
+                crate::i18n::Lang::En,
+                "the harness answered without a result",
+            ),
+            (crate::i18n::Lang::Fr, "le harness a répondu sans résultat"),
+        ] {
+            crate::i18n::with(language, || {
+                let client = Arc::new(Client::new(std::io::sink()));
+                let (a, missing) = pending_call(&client, "harness_login_device_code");
+                let (b, null) = pending_call(&client, "harness_login_device_code");
+                let lines = format!("{{\"id\":{a}}}\n{{\"id\":{b},\"result\":null}}\n");
+                client.read(lines.as_bytes(), |_| {});
+                assert_eq!(missing.join().unwrap(), Err(expected.into()));
+                assert_eq!(null.join().unwrap(), Ok(Value::Null));
+            });
+        }
     }
 
     #[test]
     fn a_closed_connection_fails_the_calls_waiting() {
-        let client = Arc::new(Client::new(std::io::sink()));
-        let (_, call) = pending_call(&client, "harness_status");
-        client.read(&b""[..], |_| {});
-        assert_eq!(call.join().unwrap(), Err("connexion perdue".into()));
+        for (language, expected) in [
+            (crate::i18n::Lang::En, "connection lost"),
+            (crate::i18n::Lang::Fr, "connexion perdue"),
+        ] {
+            crate::i18n::with(language, || {
+                let client = Arc::new(Client::new(std::io::sink()));
+                let (_, call) = pending_call(&client, "harness_status");
+                client.read(&b""[..], |_| {});
+                assert_eq!(call.join().unwrap(), Err(expected.into()));
+            });
+        }
     }
 
     #[test]
@@ -332,7 +355,14 @@ mod tests {
     fn a_call_after_close_is_refused_at_once() {
         let client = Client::new(std::io::sink());
         client.close();
-        let answer = client.call("x", Value::Null, Duration::from_secs(30));
-        assert!(answer.unwrap_err().starts_with("connexion perdue"));
+        for (language, expected) in [
+            (crate::i18n::Lang::En, "connection lost"),
+            (crate::i18n::Lang::Fr, "connexion perdue"),
+        ] {
+            let answer = crate::i18n::with(language, || {
+                client.call("x", Value::Null, Duration::from_secs(30))
+            });
+            assert!(answer.unwrap_err().starts_with(expected));
+        }
     }
 }

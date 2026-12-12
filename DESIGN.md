@@ -762,7 +762,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
-  stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep
+  stay in plan mode: the next message refines the plan and its turn asks again. Shift+Tab selects
+  the previous row without changing mode or sending a turn. Other keys keep
   the list and do their own work (scrolling the conversation). Its keys are the footer's.
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
@@ -861,6 +862,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Choosing the project folder requires confirmation because edits go directly there.
   Worktree changes stay in that directory until `/apply`. Its Git metadata is read-only
   to the isolated kernel, including when it tries to commit.
+- **Extra directories**: before a new local Kernel session's first message, use
+  `/add-dir <folder>` (`/ajouter-dossier`) to add a directory to that session. Quote
+  a folder with spaces. The daemon checks the requested paths when the first turn
+  starts. The sidebar and `/status` show the directories, using the daemon's recorded
+  paths after start and on resume. An active session's directory permissions stay fixed.
 - **Custom commands**: `commands/*.md` in the user's `~/.orcli` folder and
   `.orcli/commands/*.md` in the session folder appear after built-in commands.
   The filename names the command. Its hint is the front matter's `description:` or

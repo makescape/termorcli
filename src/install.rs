@@ -532,11 +532,19 @@ mod tests {
     fn a_package_of_a_newer_protocol_asks_to_update_orcli() {
         let home = tempfile::tempdir().unwrap();
         package(home.path(), 5, "bin/orcharness-kerneld");
-        let error = i18n::with(Lang::En, || installed(home.path())).unwrap_err();
-        assert!(
-            error.ends_with("speaks 4: update orcli to a version of protocol 5"),
-            "{error}"
-        );
+        for (language, expected) in [
+            (
+                Lang::En,
+                "speaks 4: update orcli to a version of protocol 5",
+            ),
+            (
+                Lang::Fr,
+                "le 4 : mets orcli à jour vers une version du protocole 5",
+            ),
+        ] {
+            let error = i18n::with(language, || installed(home.path())).unwrap_err();
+            assert!(error.ends_with(expected), "{error}");
+        }
     }
 
     #[test]

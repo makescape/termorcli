@@ -655,6 +655,8 @@ pub struct App {
     placement_given: bool,
     pub worktree: Option<sessions::Worktree>,
     worktree_reading: bool,
+    task_creation_read: bool,
+    pub(crate) extra_directories: Vec<String>,
     /// Why the harness would refuse a task in the folder, as it said it, when no folder of
     /// its own could take its place either.
     pub folder_error: Option<String>,
@@ -1083,6 +1085,8 @@ impl App {
             placement_given: settings.placement.is_some(),
             worktree: None,
             worktree_reading: false,
+            task_creation_read: false,
+            extra_directories: Vec::new(),
             folder_error: None,
             project_system: None,
             deleting: HashSet::new(),
@@ -1314,6 +1318,7 @@ impl App {
             "goal" => self.supports("goalProtocol"),
             "btw" => self.supports("sideQuestionProtocol"),
             "place" => !self.bash_harness && self.ssh_host().is_none() && self.task.is_none(),
+            "add-dir" => self.extra_directories_supported() && self.task.is_none(),
             _ => true,
         }
     }
@@ -1900,6 +1905,8 @@ impl App {
         self.settings.placement = Some(past.placement.clone());
         self.worktree = None;
         self.worktree_reading = false;
+        self.task_creation_read = false;
+        self.extra_directories.clear();
         self.placement_given = true;
         self.folder_error = None;
         // Another session than the one without a project works where it worked.
@@ -1928,7 +1935,7 @@ impl App {
             json!({ "taskId": past.id }),
         );
         self.read_changes();
-        self.read_worktree();
+        self.read_task_placement();
         self.past = Some(past);
         self.read_activity();
         self.load_catalog();
@@ -1941,13 +1948,14 @@ impl App {
         self.call(Call::Folder, "harness_folder_kind", params);
     }
 
-    fn read_worktree(&mut self) {
+    fn read_task_placement(&mut self) {
         let Some(task) = self.task.clone() else {
             return;
         };
-        if self.worktree.is_none()
+        if !self.task_creation_read
             && !self.worktree_reading
-            && self.settings.placement.as_deref() == Some("worktree")
+            && (self.settings.placement.as_deref() == Some("worktree")
+                || self.extra_directories_protocol())
         {
             self.worktree_reading = true;
             self.call(
@@ -1955,6 +1963,69 @@ impl App {
                 "harness_journal",
                 json!({ "taskId": task, "kind": "task.created", "limit": 1 }),
             );
+        }
+    }
+
+    fn extra_directories_protocol(&self) -> bool {
+        self.status["extraDirectoriesProtocol"]
+            .as_u64()
+            .is_some_and(|version| version >= 1)
+    }
+
+    fn extra_directories_supported(&self) -> bool {
+        !self.bash_harness && self.ssh_host().is_none() && self.extra_directories_protocol()
+    }
+
+    fn extra_directories_unavailable() -> &'static str {
+        tr!(
+            "Extra directories require a local Kernel with this capability.",
+            "Les dossiers supplémentaires nécessitent un Kernel local compatible."
+        )
+    }
+
+    /// The startup directories or the draft of a new local session.
+    pub fn set_extra_directories(&mut self, directories: Vec<String>) {
+        self.extra_directories = directories;
+        if !self.extra_directories.is_empty() {
+            self.cancel_range_send();
+            self.drop_prepared();
+        }
+    }
+
+    fn add_directory(&mut self, args: &str) -> bool {
+        if self.task.is_some() {
+            self.flash(tr!(
+                "Add directories before the first turn of a new session.",
+                "Ajoute les dossiers avant le premier tour d’une nouvelle session."
+            ));
+            return false;
+        }
+        if !self.extra_directories_supported() {
+            self.flash(Self::extra_directories_unavailable());
+            return false;
+        }
+        match super::custom::words(args) {
+            Ok(words) if words.len() == 1 && !words[0].is_empty() => {
+                let mut directories = std::mem::take(&mut self.extra_directories);
+                directories.extend(words);
+                self.set_extra_directories(directories);
+                self.toast(tr!(
+                    "Directory added for the first turn.",
+                    "Dossier ajouté pour le premier tour."
+                ));
+                true
+            }
+            Ok(_) => {
+                self.flash(tr!(
+                    "Usage: /add-dir <folder>",
+                    "Utilisation : /ajouter-dossier <dossier>"
+                ));
+                false
+            }
+            Err(error) => {
+                self.flash(error);
+                false
+            }
         }
     }
 
@@ -2087,6 +2158,9 @@ impl App {
     /// Sends the first message's start: in the launch folder, or in the folder of its own,
     /// once it exists (the start waits for it until then).
     fn launch(&mut self, mut params: Value) {
+        if !self.extra_directories.is_empty() {
+            params["extraDirectories"] = json!(self.extra_directories);
+        }
         let Some(own) = self.own_folder.clone() else {
             params["repo"] = json!(self.settings.folder);
             params["placement"] = json!(self.settings.placement);
@@ -5448,7 +5522,8 @@ impl App {
     /// a session that has its task, resumes a past one, or on a harness that cannot.
     pub fn prepare_ahead(&mut self) {
         // Worker opt-in is checked with the actual first turn and its placement.
-        if self.settings.workers || self.ssh_host().is_some() {
+        if self.settings.workers || self.ssh_host().is_some() || !self.extra_directories.is_empty()
+        {
             self.drop_prepared();
             return;
         }
@@ -5995,7 +6070,7 @@ impl App {
                     }
                     Some("running") => {
                         self.ran = true;
-                        self.read_worktree();
+                        self.read_task_placement();
                         self.hook_session_start();
                     }
                     // `idle` also precedes the first turn of a task that just opened.
@@ -6135,6 +6210,7 @@ impl App {
         self.task = None;
         self.worktree = None;
         self.worktree_reading = false;
+        self.task_creation_read = false;
         self.goal = Value::Null;
         self.goal_mutating = false;
         self.goal_show = false;
@@ -6161,10 +6237,20 @@ impl App {
         match (call, result) {
             (Call::Worktree(task), result) if self.task.as_ref() == Some(&task) => {
                 self.worktree_reading = false;
-                self.worktree = result
-                    .ok()
-                    .as_ref()
-                    .and_then(sessions::Worktree::from_journal);
+                if let Ok(events) = result {
+                    let created = events.as_array().and_then(|events| events.first());
+                    self.task_creation_read = created.is_some();
+                    self.worktree = sessions::Worktree::from_journal(&events);
+                    if let Some(paths) =
+                        created.and_then(|event| event["payload"]["extraDirectories"].as_array())
+                    {
+                        self.extra_directories = paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                }
             }
             (Call::PlaceOptions(folder), result)
                 if self.settings.folder == folder && self.task.is_none() =>
@@ -6260,6 +6346,15 @@ impl App {
                     _ => {}
                 }
             }
+            (Call::Prepare(task), Ok(_))
+                if !self.extra_directories.is_empty() && self.task.as_ref() != Some(&task) =>
+            {
+                self.call(
+                    Call::DeletePrepared,
+                    "harness_delete",
+                    json!({ "taskId": task }),
+                );
+            }
             (Call::ReadRange(read), result) if read == self.range_reads => {
                 self.read_range_result(result);
             }
@@ -6302,6 +6397,7 @@ impl App {
             (Call::Status, Ok(status)) => {
                 self.can_prepare = status["prepareProtocol"].as_u64().is_some();
                 self.status = status;
+                self.read_task_placement();
                 if self.starting {
                     self.subscribe();
                 }
@@ -8170,7 +8266,7 @@ impl App {
         if let Some(selected) = self.plan_offer {
             let rows = dialog::plan_choices(self.bash_harness);
             match action {
-                Some(Up) => {
+                Some(Up | CycleMode) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
                 }
                 Some(Down | Complete | FocusConversation) => {
@@ -9017,6 +9113,13 @@ impl App {
             return;
         }
         let (name, args) = dialog::slash_parts(typed);
+        if typed.starts_with('/') && dialog::command_of(name) == Some("add-dir") {
+            let path = args.unwrap_or_default().to_owned();
+            if self.add_directory(&path) {
+                self.editor.take();
+            }
+            return;
+        }
         if typed.starts_with('/') && dialog::command_of(name) == Some("btw") {
             let question = args.unwrap_or_default().trim().to_owned();
             self.editor.take();
@@ -9599,6 +9702,12 @@ impl App {
                 "le harness démarre encore, réessaie dans un instant"
             )
             .to_owned());
+        }
+        if self.task.is_none()
+            && !self.extra_directories.is_empty()
+            && !self.extra_directories_supported()
+        {
+            return Err(Self::extra_directories_unavailable().to_owned());
         }
         let system = if self.task.is_none() {
             self.project_system()?.cloned()
@@ -12072,6 +12181,8 @@ impl App {
         self.task_instance = None;
         self.worktree = None;
         self.worktree_reading = false;
+        self.task_creation_read = false;
+        self.extra_directories.clear();
         self.goal = Value::Null;
         self.goal_mutating = false;
         self.goal_show = false;
@@ -12116,6 +12227,10 @@ impl App {
             "new" => self.new_session(true),
             "delete" => self.current_delete(),
             "place" => self.open_place(),
+            "add-dir" => {
+                self.add_directory("");
+            }
+
             "engine" if self.task.is_some() && !self.can_switch_engine() => self.flash(busy()),
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
@@ -13439,6 +13554,120 @@ mod tests {
         assert_eq!(app.phase, None);
         app.update(Msg::Reply(Call::Phase, Ok(json!([]))));
         assert_eq!(app.phase, None);
+    }
+
+    #[test]
+    fn extra_directories_replace_preparation_and_only_travel_with_the_first_turn() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({"prepareProtocol": 1, "extraDirectoriesProtocol": 1})),
+        ));
+        let prepared = app.prepared.as_ref().unwrap().task.clone();
+        let command = r#"/ajouter-dossier "../shared files""#;
+        type_text(&mut app, command);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.editor.is_empty());
+        assert_eq!(app.extra_directories, ["../shared files"]);
+        assert!(app.prepared.is_none());
+        assert_eq!(
+            calls_of(&app, "harness_delete"),
+            [json!({"taskId": prepared})]
+        );
+        app.update(Msg::Reply(
+            Call::Prepare(prepared.clone()),
+            Ok(json!({"state": "idle"})),
+        ));
+        assert_eq!(
+            calls_of(&app, "harness_delete"),
+            [json!({"taskId": prepared}), json!({"taskId": prepared})]
+        );
+
+        send_text(&mut app, "/add-dir /another");
+        let task = running(&mut app);
+        let prepared_calls = calls_of(&app, "harness_prepare");
+        assert_eq!(prepared_calls.len(), 1);
+        assert!(prepared_calls[0].get("extraDirectories").is_none());
+        let start = &calls_of(&app, "harness_start")[0];
+        assert_eq!(
+            start["extraDirectories"],
+            json!(["../shared files", "/another"])
+        );
+        assert_ne!(start["taskId"], prepared);
+        app.update(Msg::Reply(
+            Call::Worktree(task.clone()),
+            Ok(json!([{
+                "kind": "task.created", "payload": {
+                    "extraDirectories": ["/canonical/shared files", "/another"]
+                }
+            }])),
+        ));
+        assert_eq!(
+            app.extra_directories,
+            ["/canonical/shared files", "/another"]
+        );
+        let journal_reads = calls_of(&app, "harness_journal")
+            .iter()
+            .filter(|params| params["kind"] == "task.created")
+            .count();
+        app.read_task_placement();
+        assert_eq!(
+            calls_of(&app, "harness_journal")
+                .iter()
+                .filter(|params| params["kind"] == "task.created")
+                .count(),
+            journal_reads
+        );
+        idle(&mut app, &task);
+        send_text(&mut app, "/add-dir /denied");
+        assert_eq!(
+            app.extra_directories,
+            ["/canonical/shared files", "/another"]
+        );
+        assert!(app.editor.text().contains("/denied"));
+        assert!(calls_of(&app, "harness_send").is_empty());
+        app.editor.take();
+        send_text(&mut app, "next");
+        assert!(calls_of(&app, "harness_send")[0]
+            .get("extraDirectories")
+            .is_none());
+    }
+
+    #[test]
+    fn an_in_place_resume_reads_recorded_directories_and_an_old_harness_refuses_startup_dirs() {
+        let mut app = app();
+        app.set_extra_directories(vec!["/wanted".to_owned()]);
+        send_text(&mut app, "attempt");
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("Kernel local compatible"));
+        assert!(calls_of(&app, "harness_start").is_empty());
+
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({"extraDirectoriesProtocol": 1})),
+        ));
+        app.open_past(cli_past());
+        assert!(app.extra_directories.is_empty());
+        assert!(calls_of(&app, "harness_journal")
+            .iter()
+            .any(|params| { params["taskId"] == "desk-cli" && params["kind"] == "task.created" }));
+        app.update(Msg::Reply(
+            Call::Worktree("desk-cli".to_owned()),
+            Ok(json!([{
+                "kind":"task.created", "payload":{"extraDirectories":["/recorded"]}
+            }])),
+        ));
+        app.update(Msg::Reply(
+            Call::Worktree("other".to_owned()),
+            Ok(json!([{
+                "kind":"task.created", "payload":{"extraDirectories":["/wrong"]}
+            }])),
+        ));
+        assert_eq!(app.extra_directories, ["/recorded"]);
+        app.new_session(false);
+        assert!(app.extra_directories.is_empty());
     }
 
     #[test]
@@ -21210,6 +21439,77 @@ mod tests {
             assert_eq!(i18n::lang(), Lang::Fr);
             assert_eq!(app.flash_text(), Some("Langue : français"));
         });
+    }
+
+    #[test]
+    fn legacy_title_file_corruption_is_reported_in_the_dialog_without_replacing_it() {
+        for (language, message) in [
+            (crate::i18n::Lang::En, "could not save the title"),
+            (crate::i18n::Lang::Fr, "impossible d’enregistrer le titre"),
+        ] {
+            crate::i18n::with(language, || {
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path().join("session-titles.json");
+                let corrupt = b"{";
+                std::fs::write(&path, corrupt).unwrap();
+                let mut app = app();
+                app.titles_path = Some(path.clone());
+                app.task = Some("desk-test".to_owned());
+                app.title = Some("Original title".to_owned());
+                app.open_rename("desk-test".to_owned(), "New title".to_owned(), None);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(matches!(
+                    app.dialog,
+                    Some(Dialog::Rename { error: Some(error), saving: false, .. })
+                        if error.contains(message)
+                ));
+                assert_eq!(app.title.as_deref(), Some("Original title"));
+                assert_eq!(std::fs::read(path).unwrap(), corrupt);
+            });
+        }
+    }
+
+    #[test]
+    fn simulated_plan_choices_only_send_an_explicit_build_decision() {
+        use crate::i18n::{with, Lang};
+        for (language, text) in [
+            (Lang::En, "Carry out the plan."),
+            (Lang::Fr, "Exécute le plan."),
+        ] {
+            with(language, || {
+                for (choice, mode) in [(0, Some("auto")), (1, Some("full")), (2, None)] {
+                    let mut app = app();
+                    app.settings.mode = PLAN.to_owned();
+                    let task = running(&mut app);
+                    app.event(&json!({"type":"entries", "taskId":task, "entries":[{
+                        "role":"assistant", "content":[{"type":"plan", "text":"1. Review changes"}]
+                    }]}));
+                    idle(&mut app, &task);
+                    assert_eq!(app.plan_offer, Some(0));
+                    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+                    assert_eq!(app.plan_offer, Some(2));
+                    assert_eq!(app.settings.mode, PLAN);
+                    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                    for _ in 0..choice {
+                        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                    }
+                    assert!(calls_of(&app, "harness_send").is_empty());
+                    assert_eq!(app.settings.mode, PLAN);
+                    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                    let sent = calls_of(&app, "harness_send");
+                    if let Some(mode) = mode {
+                        assert_eq!(sent.len(), 1);
+                        assert_eq!(sent[0]["permissionMode"], mode);
+                        assert_eq!(sent[0]["consigne"], text);
+                        assert_eq!(sent[0]["taskId"], task);
+                    } else {
+                        assert!(sent.is_empty());
+                        assert_eq!(app.settings.mode, PLAN);
+                        assert!(app.plan_offer.is_none());
+                    }
+                }
+            });
+        }
     }
 
     #[test]

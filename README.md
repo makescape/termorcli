@@ -178,9 +178,14 @@ archives, even if the turn fails. It remains available by ID with `-s`. Use `--t
 to change the turn's time limit from its default of 3600 seconds.
 
 With a Kernel supporting turn limits, `--max-cost <dollars>` and `--max-steps <count>`
-pass limits to the daemon on new or resumed print turns. On a new Kernel print session,
-repeat `--add-dir <folder>` to request access to additional folders. The daemon decides
-whether it can grant access. Older daemons report an error if they cannot apply the option.
+pass limits to the daemon on new or resumed print turns. Steps count tool calls.
+The cost limit applies as usage arrives, so the last request may take the total over it.
+Missing or unpriced usage ends the capped turn with an error.
+
+On a new local Kernel session, repeat `--add-dir <folder>` or use `/add-dir <folder>`
+before the first message. The daemon validates the requested folders. The sidebar and
+`/status` show them. Writes to extra folders are direct and outside the task's checkpoints.
+Older daemons report an error if they cannot apply the option.
 
 Attach images to a Kernel print turn with `orcli -p "describe these images" -i one.png -i two.jpg`.
 PNG, JPEG, GIF, and WebP files use the same limits as the interactive composer, up to 10 images

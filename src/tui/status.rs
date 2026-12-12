@@ -613,6 +613,21 @@ impl StatusReport {
                 ),
             ),
         ];
+        for (index, path) in app.extra_directories.iter().enumerate() {
+            session.push((
+                if index == 0 {
+                    tr!("Extra directories", "Dossiers supplémentaires").to_owned()
+                } else {
+                    String::new()
+                },
+                said(
+                    path.chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect::<String>(),
+                    TEXT,
+                ),
+            ));
+        }
         if let Some(placement) = placement {
             session.push((
                 tr!("Placement", "Emplacement").to_owned(),
@@ -1026,6 +1041,23 @@ fn shade(tokens: u64, most: u64) -> &'static str {
     }
 }
 
+fn kernel_state(status: &Value) -> Option<String> {
+    let state = &status["kernelState"];
+    let limit = activity::count(state["limitBytes"].as_u64()?);
+    Some(if let Some(used) = state["usedBytes"].as_u64() {
+        let used = activity::count(used);
+        trf!(
+            "{used} / {limit} bytes used",
+            "{used} / {limit} octets utilisés"
+        )
+    } else {
+        trf!(
+            "Usage unavailable · limit {limit} bytes",
+            "Occupation indisponible · limite de {limit} octets"
+        )
+    })
+}
+
 /// The settings in effect, as `config.json` and its profile gave them.
 fn config_tab(app: &App) -> Vec<Line<'static>> {
     let chrome = &app.settings.chrome;
@@ -1047,7 +1079,7 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
         spans[0].style = theme::on_canvas(if on { GREEN } else { MUTED });
         spans
     };
-    let rows = vec![
+    let mut rows = vec![
         (
             tr!("Language", "Langue").to_owned(),
             said(tr!("English", "Français"), TEXT),
@@ -1115,6 +1147,12 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
             said(chrome.keys.len().to_string(), TEXT),
         ),
     ];
+    if let Some(state) = kernel_state(&app.status) {
+        rows.push((
+            tr!("Kernel state", "État du noyau").to_owned(),
+            said(state, TEXT),
+        ));
+    }
     let mut lines = fields(rows);
     let path = crate::config::path().map_or_else(
         |_| "~/.orcli/config.json".to_owned(),
@@ -1133,6 +1171,38 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kernel_state_distinguishes_unreported_usage_and_an_absent_capability() {
+        use crate::i18n::{with, Lang};
+        use serde_json::json;
+        for (language, known, unknown) in [
+            (
+                Lang::En,
+                "1,024 / 4,096 bytes used",
+                "Usage unavailable · limit 4,096 bytes",
+            ),
+            (
+                Lang::Fr,
+                "1 024 / 4 096 octets utilisés",
+                "Occupation indisponible · limite de 4 096 octets",
+            ),
+        ] {
+            with(language, || {
+                assert_eq!(
+                    kernel_state(&json!({"kernelState":{"usedBytes":1024,"limitBytes":4096}}))
+                        .as_deref(),
+                    Some(known)
+                );
+                assert_eq!(
+                    kernel_state(&json!({"kernelState":{"usedBytes":null,"limitBytes":4096}}))
+                        .as_deref(),
+                    Some(unknown)
+                );
+                assert_eq!(kernel_state(&json!({})), None);
+            });
+        }
+    }
+
     use super::*;
 
     #[test]

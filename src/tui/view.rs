@@ -2930,6 +2930,20 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
     }
+    if !app.extra_directories.is_empty() {
+        lines.push(heading(tr!(
+            "Extra directories",
+            "Dossiers supplémentaires"
+        )));
+        for path in &app.extra_directories {
+            let path = super::chrome::safe_text(path);
+            lines.extend(
+                wrap(&path, room)
+                    .into_iter()
+                    .map(|line| Line::styled(line, theme::fg(TEXT))),
+            );
+        }
+    }
     if let Some((objective, state)) = app.goal_summary() {
         lines.push(pair(tr!("Goal", "Objectif"), state, room, BLUE));
         lines.extend(

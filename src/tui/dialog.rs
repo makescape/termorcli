@@ -570,6 +570,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/place",
         ),
         (
+            "add-dir",
+            tr!("Add a session directory", "Ajouter un dossier à la session"),
+            "/add-dir",
+        ),
+        (
             "skills",
             tr!("Skills & agents", "Compétences et agents"),
             "$",
@@ -731,6 +736,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("vim", &["vim"]),
     ("delete", &["delete", "supprimer"]),
     ("place", &["place", "lieu"]),
+    ("add-dir", &["add-dir", "ajouter-dossier"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
@@ -855,6 +861,7 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
         "lang" => tr!("[language]", "[langue]"),
         "rename" => tr!("[title]", "[titre]"),
         "btw" => tr!("<question>", "<question>"),
+        "add-dir" => tr!("<folder>", "<dossier>"),
         "goal" => tr!(
             "[objective|pause|resume|clear]",
             "[objectif|pause|reprendre|effacer]"
@@ -876,7 +883,7 @@ pub fn palette_section(id: &str) -> &'static str {
         | "diff" | "btw" => {
             tr!("Session", "Session")
         }
-        "engine" | "model" | "effort" | "speed" | "plan" | "place" => {
+        "engine" | "model" | "effort" | "speed" | "plan" | "place" | "add-dir" => {
             tr!("Model & mode", "Modèle et mode")
         }
         "skills" | "agents" | "workers" | "init" | "review" => {
@@ -1066,10 +1073,11 @@ mod tests {
             ids,
             [
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "btw",
-                "delete", "diff", "engine", "model", "effort", "speed", "plan", "place", "skills",
-                "agents", "workers", "init", "review", "apply", "details", "sidebar", "find",
-                "copy", "export", "login", "logout", "lang", "theme", "vim", "density", "doctor",
-                "status", "update", "mcp", "mcps", "rules", "ps", "editor", "help", "quit"
+                "delete", "diff", "engine", "model", "effort", "speed", "plan", "place", "add-dir",
+                "skills", "agents", "workers", "init", "review", "apply", "details", "sidebar",
+                "find", "copy", "export", "login", "logout", "lang", "theme", "vim", "density",
+                "doctor", "status", "update", "mcp", "mcps", "rules", "ps", "editor", "help",
+                "quit"
             ]
         );
         let hint = |lang, id| {

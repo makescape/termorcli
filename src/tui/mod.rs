@@ -87,6 +87,7 @@ pub fn run(
     mut settings: Settings,
     draft: Option<&str>,
     fork: bool,
+    extra_directories: Vec<String>,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
@@ -136,6 +137,7 @@ pub fn run(
         settings.resume = Some(Resume::Id(id));
     }
     let mut app = App::new(Some(daemon), tx.clone(), settings);
+    app.set_extra_directories(extra_directories);
     if let Some(draft) = draft {
         app.editor.set(draft.to_owned());
     }
@@ -1231,6 +1233,43 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_or_unavailable_mcp_listing_tells_the_user_in_both_languages() {
+        use crate::i18n::{with, Lang};
+        for (lang, empty, error) in [
+            (
+                Lang::En,
+                "no MCP server: a adds one",
+                "fixture listing unavailable",
+            ),
+            (
+                Lang::Fr,
+                "aucun serveur MCP : a en ajoute un",
+                "liste de test indisponible",
+            ),
+        ] {
+            with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.update(engines());
+                app.editor.set("/mcp".to_owned());
+                press(&mut app, KeyCode::Enter);
+                let opening = app.mcps.opening;
+                app.update(Msg::Reply(
+                    Call::McpProject(opening, app.settings.folder.clone()),
+                    Ok(json!({})),
+                ));
+                app.update(Msg::Reply(
+                    Call::McpStatuses(opening),
+                    Err(error.to_owned()),
+                ));
+                let shown = screen(&mut app, 120, 45);
+                assert!(has(&shown, empty), "{shown:#?}");
+                assert_eq!(app.flash_text(), Some(error));
+            });
+        }
+    }
+
+    #[test]
     fn the_footer_offers_the_keys_of_the_state_the_screen_is_in() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
@@ -1613,6 +1652,39 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_and_status_show_extra_directories_as_a_list() {
+        use crate::i18n::{with, Lang};
+        for (lang, label) in [
+            (Lang::En, "Extra directories"),
+            (Lang::Fr, "Dossiers supplémentaires"),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("codex", "Codex"));
+                app.set_extra_directories(vec![
+                    "/fixture/shared files".to_owned(),
+                    "/fixture/tools".to_owned(),
+                ]);
+                let sidebar = screen(&mut app, 160, 45);
+                assert!(
+                    has(&sidebar, label)
+                        && has(&sidebar, "/fixture/shared files")
+                        && has(&sidebar, "/fixture/tools"),
+                    "{sidebar:#?}"
+                );
+                app.editor.set("/status".to_owned());
+                press(&mut app, KeyCode::Enter);
+                let report = screen(&mut app, 160, 45);
+                assert!(
+                    has(&report, label)
+                        && has(&report, "/fixture/shared files")
+                        && has(&report, "/fixture/tools"),
+                    "{report:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn configured_status_items_follow_the_requested_order_and_keep_the_default() {
         use chrome::StatusItem::*;
         let mut app = a_turn(("codex", "Codex"));
@@ -1711,6 +1783,14 @@ mod tests {
         assert!(at("Ajouter --version") < at("Plan prêt"), "{planned:#?}");
         assert!(has(&planned, "construire · auto"), "{planned:#?}");
         assert!(has(&planned, "affiner le plan"), "{planned:#?}");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let shown = screen(&mut app, 100, 30);
+            assert!(
+                has(&shown, "Plan ready") && has(&shown, "build · auto"),
+                "{shown:#?}"
+            );
+            assert!(has(&shown, "keep planning"), "{shown:#?}");
+        });
         assert!(!has(&planned, "Ask anything"), "{planned:#?}");
         // A question comes before that choice: its options, then the free answer.
         app.questions.push_back(
@@ -1728,6 +1808,14 @@ mod tests {
         assert!(has(&asked, "[ ] PostgreSQL   recommandé"), "{asked:#?}");
         assert!(has(&asked, "[x] SQLite"), "{asked:#?}");
         assert!(has(&asked, "Autre :"), "{asked:#?}");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let shown = screen(&mut app, 100, 30);
+            assert!(
+                has(&shown, "Question 1/2 · Base") && has(&shown, "Other:"),
+                "{shown:#?}"
+            );
+            assert!(has(&shown, "waiting for your answer"), "{shown:#?}");
+        });
         assert!(has(&asked, "en attente de ta réponse"), "{asked:#?}");
         assert!(!has(&asked, "Plan prêt"), "{asked:#?}");
         press(&mut app, KeyCode::Tab);
