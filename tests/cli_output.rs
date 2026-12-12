@@ -966,6 +966,50 @@ fn a_turn_works_in_the_folder_unless_a_worktree_is_asked() {
 }
 
 #[test]
+fn plugin_mcp_registration_requires_confirmation_for_the_named_server() {
+    use serde_json::{json, Value};
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("checkout");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("plugin.json"),
+        r#"{
+        "name":"team", "mcp":{"fixture":{"type":"local","command":["never-executed"]}}
+    }"#,
+    )
+    .unwrap();
+    let added = cli_with_daemon(root.path())
+        .args(["plugin", "add"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{:?}", added.stderr);
+    let logged = |path| root.path().join(path);
+    assert!(!logged("mcp_add.json").exists());
+    let refused = cli_with_daemon(root.path())
+        .args(["plugin", "enable-mcp", "team", "fixture"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--confirm"));
+    assert!(!logged("mcp_add.json").exists());
+
+    let registered = cli_with_daemon(root.path())
+        .args(["plugin", "enable-mcp", "team", "fixture", "--confirm"])
+        .output()
+        .unwrap();
+    assert!(registered.status.success(), "{:?}", registered.stderr);
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(logged("mcp_add.json")).unwrap()).unwrap();
+    assert_eq!(
+        request["params"],
+        json!({
+            "name":"team-fixture", "config":{"type":"local","command":["never-executed"]}
+        })
+    );
+}
+
+#[test]
 fn configuration_errors_name_the_path_and_key_shown_by_help_and_doctor() {
     use serde_json::{json, Value};
     let dir = tempfile::tempdir().unwrap();

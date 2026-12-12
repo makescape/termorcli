@@ -324,7 +324,7 @@ fn epilogue(app: &App) -> Option<String> {
     const BOLD: &str = "\x1b[1m";
     const RESET: &str = "\x1b[0m";
     let task = app.task.as_ref()?;
-    let (accent, muted) = theme::with(app.palette(), || {
+    let (accent, muted) = theme::with_custom(app.palette(), app.custom_theme(), || {
         (
             theme::terminal_fg(theme::STRONG),
             theme::terminal_fg(theme::MUTED),
@@ -384,7 +384,11 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
             if mouse.kind == ratatui::crossterm::event::MouseEventKind::Moved);
         let hover = app.hover.clone();
         // A footer message that goes on this tick still needs the frame without it.
-        let moves = !tick || app.animated();
+        let clock_changed = tick && app.status_has(chrome::StatusItem::Clock) && {
+            let minute = sessions::now_ms().div_euclid(60_000);
+            app.status_minute.replace(minute) != Some(minute)
+        };
+        let moves = !tick || app.animated() || clock_changed;
         app.update(message);
         redraw |= match moved {
             true => app.hover != hover,
@@ -1606,6 +1610,28 @@ mod tests {
         app.reduced_motion = false;
         app.transcript.push(Item::User("bonjour".into()));
         assert!(!app.bloub_moves());
+    }
+
+    #[test]
+    fn configured_status_items_follow_the_requested_order_and_keep_the_default() {
+        use chrome::StatusItem::*;
+        let mut app = a_turn(("codex", "Codex"));
+        app.activity.tokens = Some(25);
+        app.activity.window = Some(100);
+        app.activity.usd = Some(1.25);
+        let default = screen(&mut app, 160, 45);
+        app.settings.chrome.status_line = Some(Vec::new());
+        assert_eq!(screen(&mut app, 160, 45), default);
+
+        app.settings.chrome.status_line = Some(vec![Mode, Folder, Context, Cost, Quota, Clock]);
+        app.quotas = json!({ "windows": [
+            {"limit": "five_hour", "used": 35},
+            {"limit": "seven_day", "used": 80},
+        ]});
+        let shown = screen(&mut app, 160, 45);
+        assert!(has(&shown, "auto · /projets/demo · contexte 25 % · 1,25 $ · Limite de la semaine : 80 % utilisé"), "{shown:#?}");
+        assert!(redraw_after(&mut app, [Msg::Tick]));
+        assert!(!redraw_after(&mut app, [Msg::Tick]));
     }
 
     #[test]
@@ -5402,6 +5428,59 @@ mod tests {
     }
 
     #[test]
+    fn custom_themes_are_listed_rendered_and_saved_with_their_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let themes = directory.path().join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        let path = themes.join("contrast.json");
+        std::fs::write(
+            &path,
+            r##"{"base":"light","CANVAS":"#123456","HEADING":208}"##,
+        )
+        .unwrap();
+        std::fs::write(themes.join("invalid.json"), r##"{"TEXT":"#zzff00"}"##).unwrap();
+        let (tx, _) = channel();
+        let mut settings = settings();
+        settings.user = Some(directory.path().to_owned());
+        let mut app = App::new(None, tx, settings);
+        app.editor.set("/theme".to_owned());
+        press(&mut app, KeyCode::Enter);
+        let shown = screen(&mut app, 120, 45);
+        assert!(
+            has(&shown, "contrast") && has(&shown, "thème utilisateur"),
+            "{shown:#?}"
+        );
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        let buffer = frame(&mut app, 120, 45);
+        assert_eq!(
+            buffer[(0, 0)].bg,
+            ratatui::style::Color::Rgb(0x12, 0x34, 0x56)
+        );
+        assert_eq!(app.palette(), theme::Palette::Light);
+        theme::with_custom(app.palette(), app.custom_theme(), || {
+            assert_eq!(
+                theme::color(theme::SURFACE),
+                ratatui::style::Color::Rgb(226, 226, 226)
+            );
+            assert_eq!(
+                theme::heading().fg,
+                Some(ratatui::style::Color::Indexed(208))
+            );
+        });
+        let config = directory.path().join("config.json");
+        let (saved, _) = crate::config::resolve(Some(&config), None, None).unwrap();
+        assert_eq!(saved.chrome.theme, app.settings.chrome.theme);
+        let error = theme::Preference::read("invalid", Some(directory.path())).unwrap_err();
+        assert!(
+            error.contains("invalid.json") && error.contains("TEXT"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn every_cell_sits_on_the_painted_canvas_in_both_palettes() {
         for palette in [theme::Preference::Dark, theme::Preference::Light] {
             let canvas = theme::with(
@@ -5414,7 +5493,7 @@ mod tests {
             // The opening screen, Bloub and its card on the canvas.
             let (tx, _rx) = channel();
             let mut settings = settings();
-            settings.chrome.theme = Some(palette);
+            settings.chrome.theme = Some(palette.clone());
             let mut home = App::new(None, tx, settings);
             home.update(engines());
             let buffer = frame(&mut home, 120, 40);
@@ -5422,7 +5501,7 @@ mod tests {
             assert_eq!(buffer[(0, 0)].bg, canvas);
             // A session with its sidebar, then narrow, then with the palette open over it.
             let mut session = a_turn(("codex", "Codex"));
-            session.settings.chrome.theme = Some(palette);
+            session.settings.chrome.theme = Some(palette.clone());
             for columns in [130, 80] {
                 let buffer = frame(&mut session, columns, 30);
                 assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} {columns}");
@@ -5468,10 +5547,10 @@ mod tests {
             (theme::Preference::Light, (230, 230, 230), (218, 218, 218)),
         ] {
             let mut app = a_turn(("codex", "Codex"));
-            app.settings.chrome.theme = Some(palette);
+            app.settings.chrome.theme = Some(palette.clone());
             // All of it fits: no bar.
             let buffer = frame(&mut app, 100, 30);
-            assert!((0..30).all(|y| buffer[(99, y)].bg == app_canvas(palette)));
+            assert!((0..30).all(|y| buffer[(99, y)].bg == app_canvas(&palette)));
             for at in 0..60 {
                 app.transcript.push(Item::Info(format!("ligne {at}")));
             }
@@ -5484,12 +5563,12 @@ mod tests {
             let column: Vec<_> = (3..20).map(|y| buffer[(99, y)].bg).collect();
             assert!(column.contains(&rgb(gutter)), "{palette:?} {column:?}");
             assert!(column.contains(&rgb(thumb)), "{palette:?} {column:?}");
-            assert_eq!(buffer[(99, 1)].bg, app_canvas(palette), "{palette:?}");
+            assert_eq!(buffer[(99, 1)].bg, app_canvas(&palette), "{palette:?}");
             // `[↓]` at the right of the status line; a click follows the end again.
             let (x, y) = locate(&buffer, "[↓]").expect("the button");
             assert_eq!(
                 buffer[(x, y)].fg,
-                theme::with(palette_of(palette), || { theme::color(theme::HINT) })
+                theme::with(palette_of(&palette), || { theme::color(theme::HINT) })
             );
             assert!(app.reading.anchor.is_some());
             tap(&mut app, x + 1, y);
@@ -5498,14 +5577,14 @@ mod tests {
         }
     }
 
-    fn palette_of(preference: theme::Preference) -> theme::Palette {
+    fn palette_of(preference: &theme::Preference) -> theme::Palette {
         match preference {
             theme::Preference::Light => theme::Palette::Light,
             _ => theme::Palette::Dark,
         }
     }
 
-    fn app_canvas(preference: theme::Preference) -> ratatui::style::Color {
+    fn app_canvas(preference: &theme::Preference) -> ratatui::style::Color {
         theme::with(palette_of(preference), || theme::color(theme::CANVAS))
     }
 

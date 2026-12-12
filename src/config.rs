@@ -142,13 +142,13 @@ pub fn resolve(
     if let Some(path) = user {
         let file = read_file(path)?;
         let root = object(&file, path, "$")?;
-        defaults = read_layer(root, path, None)?;
+        defaults = read_layer(root, path, None, path.parent())?;
         origins.record(path, root);
         if let Some(profiles) = root.get("profiles") {
             for (name, value) in object(profiles, path, "profiles")? {
                 let key = format!("profiles.{name}");
                 let layer = object(value, path, &key)?;
-                let choices = read_layer(layer, path, Some(name))?;
+                let choices = read_layer(layer, path, Some(name), path.parent())?;
                 if profile == Some(name.as_str()) {
                     selected = Some((choices, path, layer.clone()));
                 }
@@ -182,7 +182,7 @@ pub fn resolve(
                 return Err(project_only(key));
             }
         }
-        let choices = read_layer(root, path, None)?;
+        let choices = read_layer(root, path, None, user.and_then(Path::parent))?;
         if choices.mode.as_deref() == Some("full")
             || (choices.mode.as_deref() == Some("auto") && defaults.mode.as_deref() == Some("plan"))
         {
@@ -247,7 +247,7 @@ impl Defaults {
         }
         prefer!(self, layer; engine, model, effort, mode, lang);
         prefer!(self.chrome, layer.chrome;
-            alerts, terminal_title, theme, reduced_motion, mouse, queue_during_turn, timestamps,
+            alerts, notify, hooks, terminal_title, theme, reduced_motion, mouse, queue_during_turn, vim, status_line, timestamps,
             density, snap_prompt_to_top, update,
         );
         self.chrome.keys.extend(layer.chrome.keys);
@@ -313,6 +313,7 @@ fn read_layer(
     layer: &Map<String, Value>,
     path: &Path,
     profile: Option<&str>,
+    user_root: Option<&Path>,
 ) -> Result<Defaults, String> {
     let mut defaults = Defaults::default();
     for (name, value) in layer {
@@ -350,18 +351,62 @@ fn read_layer(
                     _ => Some(chrome::Alerts::Off),
                 };
             }
+            "notify" => defaults.chrome.notify = Some(command(value, path, &key)?),
+            "hooks" => {
+                let mut hooks = chrome::Hooks::default();
+                for (event, argv) in object(value, path, &key)? {
+                    let event_key = format!("{key}.{event}");
+                    let field = match event.as_str() {
+                        "session_start" => &mut hooks.session_start,
+                        "turn_end" => &mut hooks.turn_end,
+                        _ => {
+                            return Err(invalid(
+                                path,
+                                &event_key,
+                                tr!("unknown client hook", "hook client inconnu"),
+                            ))
+                        }
+                    };
+                    *field = Some(command(argv, path, &event_key)?);
+                }
+                defaults.chrome.hooks = Some(hooks);
+            }
             "terminal_title" => defaults.chrome.terminal_title = Some(boolean(value, path, &key)?),
             "theme" => {
-                defaults.chrome.theme = Some(match choice(&["auto", "dark", "light"])?.as_str() {
-                    "dark" => theme::Preference::Dark,
-                    "light" => theme::Preference::Light,
-                    _ => theme::Preference::Auto,
-                });
+                defaults.chrome.theme = Some(
+                    theme::Preference::read(text()?, user_root)
+                        .map_err(|why| invalid(path, &key, &why))?,
+                );
             }
             "reduced_motion" => defaults.chrome.reduced_motion = Some(boolean(value, path, &key)?),
             "mouse" => defaults.chrome.mouse = Some(boolean(value, path, &key)?),
             "queue_during_turn" => {
                 defaults.chrome.queue_during_turn = Some(boolean(value, path, &key)?)
+            }
+            "vim" => defaults.chrome.vim = Some(boolean(value, path, &key)?),
+            "status_line" => {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| invalid(path, &key, tr!("expected a list", "liste attendue")))?;
+                let mut status = Vec::new();
+                for item in items {
+                    let name = item.as_str().ok_or_else(|| {
+                        invalid(
+                            path,
+                            &key,
+                            tr!("expected item names", "noms des éléments attendus"),
+                        )
+                    })?;
+                    let field = chrome::StatusItem::parse(name).ok_or_else(|| {
+                        invalid(
+                            path,
+                            &key,
+                            &trf!("unknown item {name}", "élément inconnu {name}"),
+                        )
+                    })?;
+                    status.push(field);
+                }
+                defaults.chrome.status_line = Some(status);
             }
             "timestamps" => defaults.chrome.timestamps = Some(boolean(value, path, &key)?),
             "density" => {
@@ -399,6 +444,50 @@ fn read_layer(
         }
     }
     Ok(defaults)
+}
+
+fn command(value: &Value, path: &Path, key: &str) -> Result<Vec<String>, String> {
+    let wrong = || {
+        invalid(
+            path,
+            key,
+            tr!(
+                "expected a program and string arguments",
+                "programme et arguments texte attendus"
+            ),
+        )
+    };
+    let argv: Vec<String> = value
+        .as_array()
+        .ok_or_else(wrong)?
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .filter(|arg| !arg.contains('\0'))
+                .map(str::to_owned)
+                .ok_or_else(wrong)
+        })
+        .collect::<Result<_, _>>()?;
+    let Some(program) = argv.first().filter(|program| !program.trim().is_empty()) else {
+        return Err(wrong());
+    };
+    let executable = Path::new(program);
+    if !executable.is_absolute()
+        && !matches!(
+            executable.components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+    {
+        return Err(invalid(
+            path,
+            key,
+            tr!(
+                "use an absolute path or a program on PATH",
+                "utilise un chemin absolu ou un programme du PATH"
+            ),
+        ));
+    }
+    Ok(argv)
 }
 
 fn boolean(value: &Value, path: &Path, key: &str) -> Result<bool, String> {
@@ -470,6 +559,7 @@ mod tests {
             (r#"{"hooks": {"session_start": ["fixture"]}}"#, "hooks"),
             (r#"{"profiles": {}}"#, "profiles"),
             (r#"{"theme": true}"#, "theme"),
+            (r#"{"status_line": ["imaginary"]}"#, "status_line"),
         ] {
             std::fs::write(&project, input).unwrap();
             let Err(error) = resolve(Some(&user), Some(&project), None) else {
@@ -535,13 +625,13 @@ mod tests {
         let base = serde_json::json!({
             "alerts": "bell", "terminal_title": false, "theme": "dark",
             "reduced_motion": false, "mouse": false, "queue_during_turn": false,
-            "timestamps": false, "density": "compact", "snap_prompt_to_top": false,
+            "vim": false, "status_line": ["engine"], "timestamps": false, "density": "compact", "snap_prompt_to_top": false,
             "keys": {"commands": "f2"}, "update": "disable"
         });
         let override_layer = serde_json::json!({
             "alerts": "off", "terminal_title": true, "theme": "light",
             "reduced_motion": true, "mouse": true, "queue_during_turn": true,
-            "timestamps": true, "density": "detailed", "snap_prompt_to_top": true,
+            "vim": true, "status_line": ["clock", "cost"], "timestamps": true, "density": "detailed", "snap_prompt_to_top": true,
             "keys": {"commands": "f8"}, "update": "notify"
         });
         std::fs::write(&path, override_layer.to_string()).unwrap();

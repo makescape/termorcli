@@ -80,6 +80,15 @@ the light ones are measured where GrokDay showed them (canvas, `STRONG`, `TEXT`,
 The dark hues are Tokyo Night's (enkia, MIT), as Grok's; the light ones are taken after Tokyo Night
 Light's.
 
+User themes are JSON files in `~/.orcli/themes`. The filename, without `.json`, is
+the theme name. A file can override any token in the table or the mode colours
+`PLAN`, `AUTO_REVIEW`, `PLAN_BORDER` and `BYPASS_BORDER`. Each override is an
+RGB value such as `"#34548A"` or a terminal palette index from 0 to 255. An
+optional `base` chooses `dark`, `light` or `auto`. Missing tokens use that base
+palette, or the terminal's detected palette when the base is absent.
+`HEADING` shares `BLUE` until overridden separately. Code syntax retains its
+own highlight palette. `/theme` lists and saves the selected theme.
+
 **Mode colours**: each mode has a colour for its word on the composer's border, as Grok
 writes its mode there: plan `PLAN` `#C4A96F`, auto `AUTO_REVIEW` `#617FBE` (Grok's auto-review),
 yolo `RED`. Plan and yolo also tint the whole border in a darker one, as Grok tints it for plan:
@@ -787,6 +796,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `<engine> is waiting for the model`. Before these words, a bar of those three steps, four cells
   each: `━` `TEXT` for the steps done, a light (bold `STRONG`) running along the current one, `─`
   `FAINT` for the steps to come. How to interrupt is in the footer.
+- **Configurable status line**: `status_line` lists the items in display order:
+  `engine`, `model`, `effort`, `mode`, `context`, `cost`, `branch`, `folder`,
+  `quota` and `clock`. They follow the current turn state and notices, and use
+  the remaining space before the controls. Unknown values are left out. An empty
+  list keeps the default display. The clock uses local time.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │
   ↑:edit`). The status line of a
@@ -829,6 +843,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
   the valid values in the footer.
+- **Vim composer**: off by default. `/vim` toggles it, or set `"vim": true` in
+  the configuration. The composer labels Insert and Normal. Esc from Insert changes
+  mode without stopping a turn, and Esc from Normal keeps the existing stop binding.
+  Normal mode supports `h j k l`, `w b e`, `0 $`, `i a o`, `x`, `dd dw cw` and `u`.
 - **Side questions**: `/btw <question>` asks about the current session while a turn is
   running or idle. A scrollable dialog shows the answer. Closing it leaves the turn
   and draft alone. The question and answer stay out of the conversation, its history

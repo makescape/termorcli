@@ -291,6 +291,24 @@ pub fn limit_words(raw: &str) -> String {
     format!("{} {state}", limit_name(window))
 }
 
+/// The most-used reported quota window that is still current.
+pub(super) fn status_quota(account: &Value, now: i64) -> Option<String> {
+    let (name, used) = account["windows"]
+        .as_array()?
+        .iter()
+        .filter(|window| window["resetsAtMs"].as_i64().is_none_or(|at| at > now))
+        .filter_map(|window| {
+            let name = text(window, "limit").or_else(|| text(window, "id"))?;
+            Some((name, window["used"].as_f64()?.clamp(0.0, 100.0)))
+        })
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+    let name = limit_name(name);
+    Some(trf!(
+        "{name}: {used:.0}% used",
+        "{name} : {used:.0} % utilisé"
+    ))
+}
+
 /// The sidebar's Quotas group, `room` columns wide: the account's windows as read after the
 /// engine's last rate limit notice, the window it named in its words and colour (`YELLOW`,
 /// `RED` once refused). The notice alone while that read is missing or names no such window.
@@ -1037,10 +1055,11 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
         (
             tr!("Theme", "Thème").to_owned(),
             value(
-                chrome.theme.map(|theme| match theme {
+                chrome.theme.as_ref().map(|theme| match theme {
                     theme::Preference::Auto => "auto",
                     theme::Preference::Dark => tr!("dark", "sombre"),
                     theme::Preference::Light => tr!("light", "clair"),
+                    theme::Preference::Custom(theme) => theme.name.as_str(),
                 }),
                 "auto",
             ),

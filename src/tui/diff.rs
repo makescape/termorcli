@@ -106,12 +106,18 @@ pub struct Viewer {
     pub patch: Vec<Line<'static>>,
     pub(super) hunks: Vec<usize>,
     pub(super) palette: theme::Palette,
+    pub(super) custom_theme: Option<std::sync::Arc<theme::Custom>>,
 }
 
 impl Viewer {
-    pub fn set_palette(&mut self, palette: theme::Palette) {
-        if self.palette != palette {
+    pub fn set_palette(
+        &mut self,
+        palette: theme::Palette,
+        custom_theme: Option<std::sync::Arc<theme::Custom>>,
+    ) {
+        if self.palette != palette || self.custom_theme != custom_theme {
             self.palette = palette;
+            self.custom_theme = custom_theme;
             let scroll = self.scroll;
             self.prepare_patch();
             self.scroll = scroll;
@@ -166,7 +172,9 @@ impl Viewer {
     }
 
     fn prepare_patch(&mut self) {
-        theme::with(self.palette, || self.render_patch());
+        theme::with_custom(self.palette, self.custom_theme.clone(), || {
+            self.render_patch()
+        });
     }
 
     fn render_patch(&mut self) {

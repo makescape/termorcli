@@ -108,6 +108,52 @@ fn entries(app: &App) -> Vec<(Category, String, String, String)> {
         .to_owned(),
         "(/objectif)".to_owned(),
     ));
+    if app.supports("sideQuestionProtocol") {
+        help.push((
+            Category::Commands,
+            "/btw <question>".to_owned(),
+            tr!(
+                "Ask about the session in a separate dialog",
+                "Poser une question sur la session dans un dialogue à part"
+            )
+            .to_owned(),
+            "(btw)".to_owned(),
+        ));
+    }
+    help.extend(
+        [
+            (
+                Category::Commands,
+                "/vim",
+                tr!("Toggle Vim in the composer", "Basculer Vim dans la saisie"),
+            ),
+            (
+                Category::Input,
+                "Esc / i a o",
+                tr!(
+                    "Vim: Normal mode / insert, append, open line",
+                    "Vim : mode Normal / insérer, ajouter, ouvrir une ligne"
+                ),
+            ),
+            (
+                Category::Input,
+                "h j k l / w b e / 0 $",
+                tr!(
+                    "Vim: move by row, word or line boundary",
+                    "Vim : se déplacer par ligne, mot ou bord de ligne"
+                ),
+            ),
+            (
+                Category::Input,
+                "x / dd dw cw / u",
+                tr!(
+                    "Vim: delete, change or undo",
+                    "Vim : supprimer, remplacer ou annuler"
+                ),
+            ),
+        ]
+        .map(|(group, keys, what)| (group, keys.to_owned(), what.to_owned(), "(vim)".to_owned())),
+    );
     help
 }
 

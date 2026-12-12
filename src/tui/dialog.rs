@@ -643,6 +643,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ("lang", "Language / Langue", "/lang"),
         ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
+            "vim",
+            tr!("Toggle Vim composer", "Basculer la saisie Vim"),
+            "/vim",
+        ),
+        (
             "density",
             tr!("Tool density", "Densité des outils"),
             "/density",
@@ -723,6 +728,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("rename", &["rename", "renommer"]),
     ("goal", &["goal", "objectif"]),
     ("btw", &["btw"]),
+    ("vim", &["vim"]),
     ("delete", &["delete", "supprimer"]),
     ("place", &["place", "lieu"]),
     ("diff", &["diff"]),
@@ -1062,7 +1068,7 @@ mod tests {
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "btw",
                 "delete", "diff", "engine", "model", "effort", "speed", "plan", "place", "skills",
                 "agents", "workers", "init", "review", "apply", "details", "sidebar", "find",
-                "copy", "export", "login", "logout", "lang", "theme", "density", "doctor",
+                "copy", "export", "login", "logout", "lang", "theme", "vim", "density", "doctor",
                 "status", "update", "mcp", "mcps", "rules", "ps", "editor", "help", "quit"
             ]
         );

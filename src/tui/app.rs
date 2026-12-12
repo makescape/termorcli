@@ -596,6 +596,7 @@ pub enum Msg {
     Tick,
     /// What the update check or an update said (`crate::upgrade::watch`, `/update`).
     Update(crate::upgrade::Event),
+    ExternalFailed(chrome::ExternalCommand),
 }
 
 /// The update the sidebar names.
@@ -755,12 +756,13 @@ pub struct App {
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
     status_reports: u64,
+    pub(super) status_minute: Option<i64>,
     /// Reads of the account's quotas sent so far: only the answer to the last one is kept.
     quota_reads: u64,
     /// The account as its last quota read said it (`harness_account`), for the sidebar.
     pub quotas: Value,
     /// The rate limit notice the last quota read was asked for.
-    quotas_for: Option<String>,
+    quotas_for: Option<(Option<String>, Value, Option<i64>)>,
     review_reads: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
@@ -768,6 +770,9 @@ pub struct App {
     range_send: Option<RangeSend>,
     pub transcript: Transcript,
     pub editor: Editor,
+    plugins: Vec<crate::plugin::Package>,
+    pub(super) vim_normal: bool,
+    vim_operator: Option<char>,
     /// The position just after the space inserted by a file selection.
     picked_file: Option<(u64, usize)>,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
@@ -832,6 +837,8 @@ pub struct App {
     pub compacting_since: Option<Instant>,
     pub focus: Option<bool>,
     pub alerts: Vec<(String, Alert)>,
+    hook_session: Option<String>,
+    external_failed: HashSet<chrome::ExternalCommand>,
     pub sidebar_hidden: bool,
     pub sidebar_overlay: bool,
     pub detected_background: Option<theme::Palette>,
@@ -1059,6 +1066,11 @@ impl App {
         let kept = crate::choices::read(settings.last.as_deref());
         let model_order = serde_json::from_value(kept["modelOrder"].clone()).unwrap_or_default();
         let sidebar_hidden = kept["sidebar"] == false;
+        let plugins = settings
+            .user
+            .as_deref()
+            .and_then(|user| crate::plugin::installed(user).ok())
+            .unwrap_or_default();
         let reduced_motion = settings.chrome.motion_reduced();
         let keys = keymap::Keys::new(&settings.chrome.keys);
         let build_mode = match settings.mode.as_str() {
@@ -1123,6 +1135,7 @@ impl App {
             sent: RefCell::default(),
             models_asked: 0,
             status_reports: 0,
+            status_minute: None,
             quota_reads: 0,
             quotas: Value::Null,
             quotas_for: None,
@@ -1130,6 +1143,9 @@ impl App {
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
+            plugins,
+            vim_normal: false,
+            vim_operator: None,
             clipboard_read: None,
             clipboard_serial: 0,
             undo: VecDeque::new(),
@@ -1173,6 +1189,8 @@ impl App {
             compacting_since: None,
             focus: None,
             alerts: Vec::new(),
+            hook_session: None,
+            external_failed: HashSet::new(),
             sidebar_hidden,
             sidebar_overlay: false,
             detected_background: None,
@@ -1914,6 +1932,7 @@ impl App {
         self.past = Some(past);
         self.read_activity();
         self.load_catalog();
+        self.hook_session_start();
     }
 
     /// Asks the harness what a task would get in the folder, and whether it would start.
@@ -2242,15 +2261,19 @@ impl App {
     }
 
     pub fn palette(&self) -> theme::Palette {
-        match self
-            .settings
-            .chrome
-            .theme
-            .unwrap_or(theme::Preference::Auto)
-        {
-            theme::Preference::Auto => self.detected_background.unwrap_or_default(),
-            theme::Preference::Dark => theme::Palette::Dark,
-            theme::Preference::Light => theme::Palette::Light,
+        let detected = self.detected_background.unwrap_or_default();
+        match self.settings.chrome.theme.as_ref() {
+            Some(theme::Preference::Dark) => theme::Palette::Dark,
+            Some(theme::Preference::Light) => theme::Palette::Light,
+            Some(theme::Preference::Custom(theme)) => theme.base.unwrap_or(detected),
+            _ => detected,
+        }
+    }
+
+    pub fn custom_theme(&self) -> Option<std::sync::Arc<theme::Custom>> {
+        match self.settings.chrome.theme.as_ref() {
+            Some(theme::Preference::Custom(theme)) => Some(theme.clone()),
+            _ => None,
         }
     }
 
@@ -4496,6 +4519,12 @@ impl App {
             Outcome::Failed => self.alert(Alert::Failed),
             Outcome::Stopped => {}
         }
+        let message = match outcome {
+            Outcome::Done => Alert::Done.message(),
+            Outcome::Failed => Alert::Failed.message(),
+            Outcome::Stopped => tr!("Turn stopped", "Tour arrêté"),
+        };
+        self.external_command(chrome::ExternalCommand::TurnEnd, "turn_end", message);
         let took = self
             .turn_started
             .map_or(std::time::Duration::ZERO, |at| at.elapsed());
@@ -4505,6 +4534,11 @@ impl App {
     }
 
     fn alert(&mut self, alert: Alert) {
+        self.external_command(
+            chrome::ExternalCommand::Notify,
+            alert.event(),
+            alert.message(),
+        );
         if self.settings.chrome.alerts == Some(chrome::Alerts::Off)
             || !chrome::unfocused(self.focus, self.turn_started.map(|at| at.elapsed()))
         {
@@ -4512,6 +4546,55 @@ impl App {
         }
         let title = chrome::safe_text(self.title.as_deref().unwrap_or_default());
         self.alerts.push((title, alert));
+    }
+
+    fn hook_session_start(&mut self) {
+        let Some(task) = self
+            .task
+            .as_ref()
+            .filter(|task| self.hook_session.as_ref() != Some(task))
+        else {
+            return;
+        };
+        self.hook_session = Some(task.clone());
+        self.external_command(
+            chrome::ExternalCommand::SessionStart,
+            "session_start",
+            tr!("Session opened", "Session ouverte"),
+        );
+    }
+
+    fn external_command(&self, kind: chrome::ExternalCommand, event: &str, message: &str) {
+        use chrome::ExternalCommand::*;
+        let settings = &self.settings.chrome;
+        let argv = match kind {
+            Notify => settings.notify.as_ref(),
+            SessionStart => settings
+                .hooks
+                .as_ref()
+                .and_then(|hooks| hooks.session_start.as_ref()),
+            TurnEnd => settings
+                .hooks
+                .as_ref()
+                .and_then(|hooks| hooks.turn_end.as_ref()),
+        };
+        let (Some(argv), Some(home)) = (argv.cloned(), self.settings.user.clone()) else {
+            return;
+        };
+        let title = chrome::safe_text(self.title.as_deref().unwrap_or_default());
+        let payload = json!({
+            "event": event,
+            "session": self.task,
+            "folder": self.settings.folder,
+            "title": if title.is_empty() { "orcli" } else { title.as_str() },
+            "message": message,
+        });
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if chrome::run_external(&argv, &home, &payload, Duration::from_secs(10)).is_err() {
+                let _ = tx.send(Msg::ExternalFailed(kind));
+            }
+        });
     }
 
     /// What the harness says of the model in use. Without a model chosen, the engine's
@@ -4818,6 +4901,21 @@ impl App {
         }
         match msg {
             Msg::Update(event) => self.on_update(event),
+            Msg::ExternalFailed(kind) if self.external_failed.insert(kind) => {
+                use chrome::ExternalCommand::*;
+                self.flash(match kind {
+                    Notify => tr!(
+                        "Notification command failed",
+                        "La commande de notification a échoué"
+                    ),
+                    SessionStart => tr!(
+                        "session_start hook failed",
+                        "Le hook session_start a échoué"
+                    ),
+                    TurnEnd => tr!("turn_end hook failed", "Le hook turn_end a échoué"),
+                });
+            }
+            Msg::ExternalFailed(_) => {}
             Msg::Tick => {
                 self.tick += 1;
                 // The page of a sign-in in the browser, asked each second until known; for
@@ -5074,22 +5172,41 @@ impl App {
         self.read_quotas();
     }
 
-    /// Reads the account's quotas for the sidebar once per rate limit notice shown, live or
-    /// from a session's history (the same notice comes back after a restart). A session
-    /// without a notice forgets the read: the next notice is read again.
+    pub(super) fn status_has(&self, item: chrome::StatusItem) -> bool {
+        self.settings
+            .chrome
+            .status_line
+            .as_ref()
+            .is_some_and(|items| items.contains(&item))
+    }
+
+    /// The sidebar asks once for each limit notice. An opted-in status line also refreshes
+    /// the account periodically even before a notice.
     fn read_quotas(&mut self) {
-        if self.transcript.limit.is_none() {
+        let periodic = self.status_has(chrome::StatusItem::Quota);
+        if self.transcript.limit.is_none() && !periodic {
             self.quotas_for = None;
+            self.quotas = Value::Null;
             return;
         }
-        if self.quotas_for == self.transcript.limit {
+        let Some(params) = self.account_params() else {
+            return;
+        };
+        let bucket = periodic.then(|| sessions::now_ms().div_euclid(300_000));
+        let key = (self.transcript.limit.clone(), params.clone(), bucket);
+        if self.quotas_for.as_ref() == Some(&key) {
             return;
         }
-        if let Some(params) = self.account_params() {
-            self.quotas_for.clone_from(&self.transcript.limit);
-            self.quota_reads += 1;
-            self.call(Call::Quotas(self.quota_reads), "harness_account", params);
+        if self
+            .quotas_for
+            .as_ref()
+            .is_some_and(|(_, account, _)| account != &params)
+        {
+            self.quotas = Value::Null;
         }
+        self.quotas_for = Some(key);
+        self.quota_reads += 1;
+        self.call(Call::Quotas(self.quota_reads), "harness_account", params);
     }
 
     fn snapshot(&self) -> Editor {
@@ -5115,6 +5232,17 @@ impl App {
                 Some(false)
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                if self.vim_normal
+                    && self.dialog.is_none()
+                    && !self.shell_mode
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    if let KeyCode::Char(ch) = key.code {
+                        return (ch != 'u').then_some(false);
+                    }
+                }
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(key);
                 match self.keys.action(*key) {
                     None if matches!(key.code, KeyCode::Char(_)) && !ctrl => Some(true),
@@ -5868,6 +5996,7 @@ impl App {
                     Some("running") => {
                         self.ran = true;
                         self.read_worktree();
+                        self.hook_session_start();
                     }
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran && self.busy => {
@@ -5884,6 +6013,13 @@ impl App {
                         self.drain();
                         if offer {
                             self.offer_plan();
+                            if self.plan_offer.is_some() {
+                                self.external_command(
+                                    chrome::ExternalCommand::Notify,
+                                    Alert::Plan.event(),
+                                    Alert::Plan.message(),
+                                );
+                            }
                         }
                         if let Some((_, alert)) = self.alerts.get_mut(before) {
                             if self.plan_offer.is_some() {
@@ -8051,6 +8187,30 @@ impl App {
                 _ => {}
             }
         }
+        if self.settings.chrome.vim == Some(true) && !self.shell_mode {
+            if action == Some(Cancel) {
+                if !self.vim_normal {
+                    self.vim_normal = true;
+                    self.editor.forget_selection();
+                    self.editor.vim_normal_cursor();
+                    return;
+                }
+                if self.vim_operator.take().is_some() {
+                    return;
+                }
+            }
+            if self.vim_normal
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                if let KeyCode::Char(ch) = key.code {
+                    self.vim_key(ch);
+                    return;
+                }
+            }
+            self.vim_operator = None;
+        }
         // Text or a placeholder selected with the mouse: Backspace and Delete remove it,
         // typed text takes its place, any other key forgets the selection.
         if self.editor.selection().is_some() {
@@ -8135,6 +8295,63 @@ impl App {
                 if let KeyCode::Char(ch) = key.code {
                     self.type_character(ch);
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn vim_key(&mut self, ch: char) {
+        self.editor.forget_selection();
+        match (self.vim_operator.take(), ch) {
+            (Some('d'), 'd') => self.editor.vim_delete_line(),
+            (Some(operator @ ('d' | 'c')), 'w') => {
+                self.editor.vim_delete_word(operator == 'c');
+                self.vim_normal = operator != 'c';
+            }
+            (None, 'd' | 'c') => self.vim_operator = Some(ch),
+            (None, 'h' | 'l') => self.editor.vim_horizontal(ch == 'l'),
+            (None, 'j' | 'k') => {
+                let width = self
+                    .drawn
+                    .borrow()
+                    .input
+                    .as_ref()
+                    .map_or(80, |input| input.width);
+                self.editor.vertical(usize::from(width), ch == 'j');
+                self.editor.vim_normal_cursor();
+            }
+            (None, 'w') => {
+                self.editor.vim_next_word();
+                self.editor.vim_normal_cursor();
+            }
+            (None, 'b') => self.editor.vim_previous_word(),
+            (None, 'e') => {
+                self.editor.vim_word_end();
+                self.editor.vim_normal_cursor();
+            }
+            (None, '0') => self.editor.home(),
+            (None, '$') => {
+                self.editor.end();
+                self.editor.vim_normal_cursor();
+            }
+            (None, 'i' | 'a' | 'o') => {
+                if ch == 'a' && self.editor.split().1.starts_with(|ch| ch != '\n') {
+                    self.editor.right();
+                } else if ch == 'o' {
+                    self.editor.end();
+                    self.editor.insert('\n');
+                }
+                self.vim_normal = false;
+            }
+            (None, 'x') => {
+                if !self.editor.split().1.starts_with('\n') {
+                    self.editor.delete();
+                    self.editor.vim_normal_cursor();
+                }
+            }
+            (None, 'u') => {
+                self.undo_edit(false);
+                self.editor.vim_normal_cursor();
             }
             _ => {}
         }
@@ -8481,7 +8698,7 @@ impl App {
 
     /// The list of the skills and agents to name; `typed`: opened on a `$` of the input.
     fn open_skills(&mut self, filter: Option<String>) {
-        let choices = match &self.catalog {
+        let mut choices: Vec<Choice> = match &self.catalog {
             Catalog::Loaded(entries) => entries
                 .iter()
                 .map(|entry| {
@@ -8498,6 +8715,17 @@ impl App {
                 .collect(),
             _ => Vec::new(),
         };
+        for plugin in &self.plugins {
+            let origin = plugin.name.as_str();
+            for skill in plugin.skills.keys() {
+                let name = format!("{origin}:{skill}");
+                choices.push(Choice::new(
+                    &format!("plugin:{name}"),
+                    &name,
+                    &trf!("skill · plugin {origin}", "compétence · plugin {origin}"),
+                ));
+            }
+        }
         let empty = match &self.catalog {
             Catalog::Loading => tr!("the list is loading…", "la liste se charge…"),
             Catalog::Unsupported => tr!(
@@ -9665,7 +9893,15 @@ impl App {
             .ssh_host()
             .is_none()
             .then_some(self.settings.folder.as_path());
-        super::custom::commands(self.settings.user.as_deref(), project)
+        let mut commands = super::custom::commands(self.settings.user.as_deref(), project);
+        for plugin in &self.plugins {
+            for (name, body) in &plugin.commands {
+                commands
+                    .entry(format!("{}:{name}", plugin.name))
+                    .or_insert_with(|| super::custom::Custom::from_plugin(&plugin.name, body));
+            }
+        }
+        commands
     }
 
     fn run_custom(&mut self, name: &str, args: &str) -> bool {
@@ -9911,6 +10147,7 @@ impl App {
         let mut viewer = super::diff::Viewer {
             requested_path: path,
             palette: self.palette(),
+            custom_theme: self.custom_theme(),
             ..Default::default()
         };
         if let Some(task) = &self.task {
@@ -11972,6 +12209,17 @@ impl App {
             "plan" => self.toggle_plan(),
             "goal" => self.goal_command(""),
             "btw" => self.side_question(""),
+            "vim" => {
+                let enabled = self.settings.chrome.vim != Some(true);
+                self.settings.chrome.vim = Some(enabled);
+                self.vim_normal = false;
+                self.vim_operator = None;
+                self.toast(if enabled {
+                    tr!("Vim composer enabled", "Saisie Vim activée")
+                } else {
+                    tr!("Vim composer disabled", "Saisie Vim désactivée")
+                });
+            }
             "skills" => self.open_skills(None),
             "agents" => self.open_agents(),
             "workers" => self.open_workers(),
@@ -11980,22 +12228,28 @@ impl App {
             "review" => self.open_review(),
             "lang" => self.open_languages(),
             "theme" => {
-                let choices = vec![
+                let mut choices = vec![
                     Choice::new("auto", tr!("Automatic", "Automatique"), ""),
                     Choice::new("dark", tr!("Dark", "Sombre"), ""),
                     Choice::new("light", tr!("Light", "Clair"), ""),
                 ];
-                let mut picker = Picker::new(PickerKind::Theme, tr!("Theme", "Thème"), choices);
-                picker.selected = match self
+                if let Some(user) = &self.settings.user {
+                    choices.extend(theme::names(user).into_iter().map(|name| {
+                        Choice::new(&name, &name, tr!("user theme", "thème utilisateur"))
+                    }));
+                }
+                let active = self
                     .settings
                     .chrome
                     .theme
-                    .unwrap_or(theme::Preference::Auto)
-                {
-                    theme::Preference::Auto => 0,
-                    theme::Preference::Dark => 1,
-                    theme::Preference::Light => 2,
-                };
+                    .as_ref()
+                    .map_or("auto", theme::Preference::name);
+                let mut picker = Picker::new(PickerKind::Theme, tr!("Theme", "Thème"), choices);
+                picker.selected = picker
+                    .choices
+                    .iter()
+                    .position(|choice| choice.id == active)
+                    .unwrap_or_default();
                 self.dialog = Some(Dialog::Picker(picker));
             }
             "density" => {
@@ -12470,11 +12724,22 @@ impl App {
                 self.toast(tr!("Language: English", "Langue : français"));
             }
             PickerKind::Theme => {
-                self.settings.chrome.theme = Some(match choice.id.as_str() {
-                    "dark" => theme::Preference::Dark,
-                    "light" => theme::Preference::Light,
-                    _ => theme::Preference::Auto,
-                });
+                let name = choice.id.as_str();
+                match theme::Preference::read(name, self.settings.user.as_deref()) {
+                    Ok(preference) => {
+                        self.settings.chrome.theme = Some(preference);
+                        if let Some(user) = &self.settings.user {
+                            if let Err(error) = crate::config::set(
+                                &user.join("config.json"),
+                                "theme",
+                                Value::from(name),
+                            ) {
+                                self.flash(error);
+                            }
+                        }
+                    }
+                    Err(error) => self.flash(error),
+                }
             }
             PickerKind::Density => {
                 let Some(density) = chrome::Density::of(&choice.id) else {
@@ -12504,7 +12769,29 @@ impl App {
             }
             // The `$` typed is replaced by the name, a space after it.
             PickerKind::Skill => {
-                self.editor.insert_str(&format!("${} ", choice.id));
+                if let Some((plugin, skill)) = choice
+                    .id
+                    .strip_prefix("plugin:")
+                    .and_then(|id| id.split_once(':'))
+                {
+                    let body = self
+                        .plugins
+                        .iter()
+                        .find(|package| package.name == plugin)
+                        .and_then(|package| package.skills.get(skill));
+                    if let Some(body) = body {
+                        let label = trf!(
+                            "Plugin skill {plugin}:{skill}",
+                            "Compétence du plugin {plugin}:{skill}"
+                        );
+                        let context = super::ranges::text_block(&label, body);
+                        self.editor
+                            .join_file(&format!("${plugin}:{skill}"), context.into());
+                        self.editor.insert(' ');
+                    }
+                } else {
+                    self.editor.insert_str(&format!("${} ", choice.id));
+                }
             }
             // The `@` typed becomes `@path`, a space after it.
             PickerKind::File => {
@@ -17675,6 +17962,111 @@ mod tests {
     /// A turn stopped with Esc, then `/new` before the harness says the old task is idle:
     /// the new session's message goes at once instead of waiting in line forever.
     #[test]
+    #[cfg(unix)]
+    fn external_notifications_and_hooks_receive_events_from_the_app() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.user = Some(directory.path().to_owned());
+        let command = |file: &str| {
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("cat > {file}.new && mv {file}.new {file}.json"),
+            ]
+        };
+        app.settings.chrome.notify = Some(command("notify"));
+        app.settings.chrome.hooks = Some(chrome::Hooks {
+            session_start: Some(command("start")),
+            turn_end: Some(command("end")),
+        });
+        app.task = Some("desk-test".to_owned());
+        app.title = Some("Fixture title".to_owned());
+        app.focus = Some(true);
+        app.hook_session_start();
+        app.close_turn(Outcome::Done);
+        let read = |file: &str| {
+            let path = directory.path().join(format!("{file}.json"));
+            let cutoff = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < cutoff && !path.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(read("start")["event"], "session_start");
+        assert_eq!(read("end")["event"], "turn_end");
+        let done = read("notify");
+        assert_eq!(done["event"], "turn_finished");
+        assert_eq!(done["session"], "desk-test");
+        assert_eq!(done["title"], "Fixture title");
+        assert!(app.alerts.is_empty());
+        std::fs::remove_file(directory.path().join("notify.json")).unwrap();
+        app.alert(Alert::Permission);
+        assert_eq!(read("notify")["event"], "permission_waiting");
+    }
+
+    #[test]
+    fn vim_normal_motions_and_edits_keep_the_draft_and_cursor_in_sync() {
+        let mut app = app();
+        assert_ne!(app.settings.chrome.vim, Some(true));
+        type_text(&mut app, "/vim");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.chrome.vim, Some(true));
+        assert!(!app.vim_normal);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.vim_normal);
+        let text = "one two\ncat";
+        for (command, at, expected) in [
+            ("h", 1, 0),
+            ("l", 0, 1),
+            ("j", 1, 9),
+            ("k", 9, 1),
+            ("w", 0, 4),
+            ("b", 4, 0),
+            ("e", 0, 2),
+            ("0", 2, 0),
+            ("$", 0, 6),
+        ] {
+            app.editor.set(text.to_owned());
+            app.editor.place(at);
+            type_text(&mut app, command);
+            assert_eq!(app.editor.cursor(), expected, "{command}");
+            assert_eq!(app.editor.text(), text, "{command}");
+        }
+        for (command, at, expected, cursor, normal) in [
+            ("i", 2, text, 2, false),
+            ("a", 2, text, 3, false),
+            ("o", 4, "one two\n\ncat", 8, false),
+            ("x", 4, "one wo\ncat", 4, true),
+            ("dd", 4, "cat", 0, true),
+            ("dw", 0, "two\ncat", 0, true),
+            ("cw", 0, " two\ncat", 0, false),
+            ("xu", 4, text, 4, true),
+        ] {
+            app.vim_normal = true;
+            app.editor.set(text.to_owned());
+            app.editor.place(at);
+            type_text(&mut app, command);
+            assert_eq!(app.editor.text(), expected, "{command}");
+            assert_eq!(app.editor.cursor(), cursor, "{command}");
+            assert_eq!(app.vim_normal, normal, "{command}");
+        }
+    }
+
+    #[test]
+    fn vim_escape_only_stops_a_turn_from_normal_mode() {
+        let mut app = app();
+        app.settings.chrome.vim = Some(true);
+        let task = running(&mut app);
+        type_text(&mut app, "été");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.busy && app.vim_normal);
+        assert_eq!(app.editor.cursor(), "ét".len());
+        assert!(calls_of(&app, "harness_stop").is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_stop"), [json!({"taskId": task})]);
+    }
+
+    #[test]
     fn side_question_during_a_turn_is_transient_and_ignores_a_stale_reply() {
         let mut app = app();
         let task = running(&mut app);
@@ -18933,6 +19325,65 @@ mod tests {
             .find(|(method, _)| *method == "harness_start")
             .unwrap();
         assert_eq!(start["consigne"], INIT_PROMPT);
+    }
+
+    #[test]
+    fn plugin_prompts_show_their_origin_and_only_selection_adds_skill_context() {
+        let scratch = tempfile::tempdir().unwrap();
+        let package = scratch.path().join("package");
+        let user = scratch.path().join("user");
+        std::fs::create_dir_all(package.join("commands")).unwrap();
+        std::fs::create_dir_all(package.join("skills/review")).unwrap();
+        std::fs::write(package.join("plugin.json"), r#"{"name":"team"}"#).unwrap();
+        std::fs::write(package.join("commands/check.md"), "Check $1").unwrap();
+        std::fs::write(
+            package.join("skills/review/SKILL.md"),
+            "Read the fixture tests.",
+        )
+        .unwrap();
+        crate::plugin::add(&user, &package).unwrap();
+
+        let mut app = app();
+        app.plugins = crate::plugin::installed(&user).unwrap();
+        app.status["sideQuestionProtocol"] = json!(1);
+        app.status["goalProtocol"] = json!(1);
+        app.open_commands(String::new());
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing command palette");
+        };
+        let row = |id| {
+            picker
+                .choices
+                .iter()
+                .position(|choice| choice.id == id)
+                .unwrap()
+        };
+        assert!(row("goal") < row("btw") && row("btw") < row("delete"));
+        assert!(row("theme") < row("vim") && row("vim") < row("density"));
+        assert!(row("density") < row("custom:team:check"));
+        assert!(picker.choices[row("custom:team:check")]
+            .hint
+            .contains("plugin team"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+        type_text(&mut app, "/team:check one");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "Check one");
+        assert!(!app.busy);
+        app.editor.take();
+
+        type_text(&mut app, "$team:review");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing skill menu");
+        };
+        assert_eq!(picker.chosen().unwrap().hint, "compétence · plugin team");
+        assert!(app.outgoing().files.is_empty());
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "$team:review ");
+        let outgoing = app.outgoing();
+        assert_eq!(outgoing.files.len(), 1);
+        assert!(outgoing.files[0].block.contains("Read the fixture tests."));
+        assert!(!app.busy);
     }
 
     #[test]

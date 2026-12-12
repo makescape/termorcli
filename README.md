@@ -410,6 +410,54 @@ are configured by the user. Local project defaults apply to local sessions.
 `ORCLI_LANG` sets the fallback language when the options and files supply none.
 A resumed session keeps its engine and account.
 
+Set `status_line` to an ordered array to add information to the status line. The
+available items are `engine`, `model`, `effort`, `mode`, `context`, `cost`,
+`branch`, `folder`, `quota` and `clock`. An empty list keeps the default display.
+For example, `"status_line": ["branch", "context", "clock"]`.
+
+### Local plugins
+
+Run `orcli plugin add <directory>` with a local directory or checked-out Git repository.
+At its root, place `plugin.json` with a `name` field, for example
+`{"name":"team"}`. Add prompt commands as `commands/<name>.md` and skills as
+`skills/<name>/SKILL.md`. Names use lowercase ASCII letters, digits, hyphens or
+underscores. The plugin register lives inside the orcli user directory.
+
+Installed commands appear in `/` as `/team:command` and expand into a draft. Skills
+appear in `$` as `team:skill`. Selecting a skill attaches its Markdown to the draft
+for you to send. Packaging, installation and updates run no plugin content.
+
+`orcli plugin list` shows installed names. `orcli plugin update <name>` refreshes the
+stored copy from the original directory. `orcli plugin remove <name>` removes the
+stored copy. Open a new orcli session to pick up registry changes.
+
+A manifest may include an `mcp` map. A declaration is either
+`{"type":"local","command":["program","argument"]}` or
+`{"type":"remote","url":"https://example.test/mcp"}`. Inspect the specific declaration
+with `orcli plugin mcp <plugin> <server>`. To register that server with the local
+harness under `<plugin>-<server>`, run
+`orcli plugin enable-mcp <plugin> <server> --confirm`. Plugin installation, updates
+and removal leave the harness's MCP registry alone.
+
+### Notification commands and session hooks
+
+In the user configuration, `"notify": ["/path/to/notify-json", "--quiet"]` names
+a program and optional arguments. orcli starts it directly and writes one JSON
+record on standard input. The record carries
+`event`, `session`, `folder`, `title` and `message`. Notification events are
+`turn_finished`, `turn_failed`, `permission_waiting`, `question_waiting` and
+`plan_waiting`. The external command is independent of terminal bells and focus.
+The title can include the first line of the prompt.
+
+The user file can also set `"hooks": {"session_start": ["/path/to/program"], "turn_end":
+["/path/to/program"]}`. `session_start` observes an opened session. `turn_end`
+observes completion, failure or interruption. Hooks receive the same JSON fields
+with their own event names. They have no power over turns or permissions. Commands
+run from the user configuration directory, with a ten-second limit. orcli discards
+their output and reports the first failure for each command in the session.
+Project configuration cannot supply executable commands. Tool hooks are managed
+by the harness when available.
+
 ### Updates
 
 As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer orcli

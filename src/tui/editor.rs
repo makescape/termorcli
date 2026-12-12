@@ -452,6 +452,110 @@ impl Editor {
         self.cursor = self.line_end();
     }
 
+    /// Normal mode rests on a character, or at the start of an empty line.
+    pub fn vim_normal_cursor(&mut self) {
+        if self.cursor == self.line_end() && self.cursor != self.line_start() {
+            self.left();
+        }
+    }
+
+    pub fn vim_horizontal(&mut self, right: bool) {
+        if right && self.cursor < self.line_end() {
+            self.right();
+            self.vim_normal_cursor();
+        } else if !right && self.cursor > self.line_start() {
+            self.left();
+        }
+    }
+
+    fn vim_class(ch: char) -> u8 {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub fn vim_next_word(&mut self) {
+        let class = self.after().map(Self::vim_class);
+        while self
+            .after()
+            .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+        {
+            self.right();
+        }
+        while self.after().is_some_and(char::is_whitespace) {
+            self.right();
+        }
+    }
+
+    pub fn vim_previous_word(&mut self) {
+        while self.before().is_some_and(char::is_whitespace) {
+            self.left();
+        }
+        let class = self.before().map(Self::vim_class);
+        while self
+            .before()
+            .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+        {
+            self.left();
+        }
+    }
+
+    pub fn vim_word_end(&mut self) {
+        self.right();
+        while self.after().is_some_and(char::is_whitespace) {
+            self.right();
+        }
+        let mut last = self.cursor;
+        let class = self.after().map(Self::vim_class);
+        while self
+            .after()
+            .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+        {
+            last = self.cursor;
+            self.right();
+        }
+        self.cursor = last;
+    }
+
+    pub fn vim_delete_word(&mut self, change: bool) {
+        let start = self.cursor;
+        let line = self.line_end();
+        if change && self.after().is_some_and(|ch| !ch.is_whitespace()) {
+            let class = self.after().map(Self::vim_class);
+            while self
+                .after()
+                .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+            {
+                self.right();
+            }
+        } else {
+            self.vim_next_word();
+        }
+        let end = self.cursor.min(line);
+        self.cursor = start;
+        self.edit(start..end, "");
+        if !change {
+            self.vim_normal_cursor();
+        }
+    }
+
+    pub fn vim_delete_line(&mut self) {
+        let start = self.line_start();
+        let end = self.line_end();
+        let range = if end < self.text.len() {
+            start..end + 1
+        } else {
+            start.saturating_sub(1)..end
+        };
+        self.cursor = range.start;
+        self.edit(range, "");
+        self.home();
+    }
+
     pub fn kill_to_end(&mut self) -> Option<Self> {
         let start = self.cursor;
         let end = self.line_end();

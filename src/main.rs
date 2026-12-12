@@ -16,6 +16,7 @@ mod doctor;
 mod install;
 mod interrupt;
 mod mcp;
+mod plugin;
 mod print;
 mod review;
 mod sessions;
@@ -52,6 +53,13 @@ orcli <command> [options]
                          Use --force to overwrite an existing file
   sessions wait <id>     Observe an existing session (alias: task wait)
                          --timeout <seconds> (default: 120), --json for the observed status
+  plugin add <directory> Install a local plugin without running it
+  plugin list            List installed plugins
+  plugin update <name>   Refresh an installed plugin from its local source
+  plugin remove <name>   Remove an installed plugin
+  plugin mcp <name> <id> Show a plugin’s MCP declaration for review
+  plugin enable-mcp      Register that server with the local harness
+                         <name> <id> --confirm
   mcp list               The MCP servers of your file and of this folder, with their status (--json: raw)
   mcp add <name> [opts]  Add an MCP server to the harness's mcp.json. [opts]: --url URL
                          [--header name=value]... (remote), or [--env name=value]... -- command... (local)
@@ -127,6 +135,13 @@ orcli <commande> [options]
                          Utilise --force pour remplacer un fichier existant
   sessions wait <id>     Observe une session existante (alias : task wait)
                          --timeout <secondes> (120 par défaut), --json pour l’état observé
+  plugin add <dossier>   Installe un plugin local sans l’exécuter
+  plugin list            Liste les plugins installés
+  plugin update <nom>    Actualise un plugin depuis sa source locale
+  plugin remove <nom>    Retire un plugin installé
+  plugin mcp <nom> <id>  Affiche la déclaration MCP d’un plugin pour examen
+  plugin enable-mcp      Enregistre ce serveur auprès du harness local
+                         <nom> <id> --confirm
   mcp list               Les serveurs MCP de ton fichier et de ce dossier, avec leur état (--json : brut)
   mcp add <nom> [opts]   Ajoute un serveur MCP au mcp.json du harness. [opts] : --url URL
                          [--header nom=valeur]... (distant), ou [--env nom=valeur]... -- commande... (local)
@@ -235,6 +250,7 @@ struct Options {
     force: bool,
     yes: bool,
     check_update: bool,
+    confirm: bool,
     print: bool,
     initial_prompt: Option<String>,
     ephemeral: bool,
@@ -362,6 +378,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--all" => options.all = true,
             "--json" => options.json = true,
             "--json-stream" => options.json_stream = true,
+            "--confirm" => options.confirm = true,
             "--timeout" => {
                 options.timeout = Some(
                     value()?
@@ -617,6 +634,17 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         return Err(tr!(
             "--force needs sessions export",
             "--force demande sessions export"
+        )
+        .to_owned());
+    }
+    if options.confirm
+        && (options.print
+            || options.positional.len() != 4
+            || options.positional[..2] != ["plugin", "enable-mcp"])
+    {
+        return Err(tr!(
+            "--confirm requires plugin enable-mcp <plugin> <server>",
+            "--confirm demande plugin enable-mcp <plugin> <serveur>"
         )
         .to_owned());
     }
@@ -1132,6 +1160,35 @@ fn mcp_test(options: &Options, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn enable_plugin_mcp(options: &Options, plugin: &str, server: &str) -> Result<(), String> {
+    if !options.confirm {
+        return Err(tr!(
+            "Review the declaration with plugin mcp, then confirm this server with --confirm.",
+            "Examine la déclaration avec plugin mcp, puis confirme ce serveur avec --confirm."
+        )
+        .to_owned());
+    }
+    if options.ssh.is_some() {
+        return Err(tr!(
+            "Register plugin servers with the local harness.",
+            "Enregistre les serveurs des plugins auprès du harness local."
+        )
+        .to_owned());
+    }
+    let config = plugin::mcp(&install::user()?, plugin, server)?;
+    let name = format!("{plugin}-{server}");
+    let daemon = start_daemon(options)?;
+    daemon.call(
+        "harness_mcp_add",
+        serde_json::json!({ "name": name, "config": config }),
+    )?;
+    say(trf!(
+        "MCP server {name} registered",
+        "Serveur MCP {name} enregistré"
+    ));
+    Ok(())
+}
+
 /// `orcli mcp auth <name>`, `orcli mcp logout <name>`.
 fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
     let daemon = start_daemon(options)?;
@@ -1530,6 +1587,22 @@ fn main() -> ExitCode {
         ["sessions" | "task", "wait", id] => {
             return command_exit(sessions::wait::run(&options, id))
         }
+        ["plugin", "add", source] => install::user()
+            .and_then(|user| plugin::add(&user, Path::new(source)))
+            .map(say),
+        ["plugin", "list"] => install::user()
+            .and_then(|user| plugin::installed(&user))
+            .map(|packages| {
+                for package in packages {
+                    say(package.name);
+                }
+            }),
+        ["plugin", "update", name] => install::user().and_then(|user| plugin::update(&user, name)),
+        ["plugin", "remove", name] => install::user().and_then(|user| plugin::remove(&user, name)),
+        ["plugin", "mcp", name, server] => install::user()
+            .and_then(|user| plugin::mcp(&user, name, server))
+            .map(say),
+        ["plugin", "enable-mcp", name, server] => enable_plugin_mcp(&options, name, server),
         ["mcp", "list"] => mcp_list(&options),
         ["mcp", "add", name, command @ ..] => {
             let command: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();

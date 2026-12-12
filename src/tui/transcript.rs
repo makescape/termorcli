@@ -421,7 +421,7 @@ pub struct Transcript {
 }
 
 /// `12:26 PM` (`12:26` in French): the local time of `ms`, milliseconds since the epoch.
-fn clock(ms: i64) -> Option<String> {
+pub(super) fn clock(ms: i64) -> Option<String> {
     use chrono::{Local, TimeZone, Timelike};
     let at = Local.timestamp_millis_opt(ms).single()?;
     Some(clock_text(at.hour(), at.minute()))

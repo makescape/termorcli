@@ -108,7 +108,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.sidebar_overlay = false;
     }
     let palette = app.palette();
-    theme::with(palette, || {
+    theme::with_custom(palette, app.custom_theme(), || {
         // The canvas is painted in both palettes, as Grok paints its own: every widget sits
         // on it, and no cell keeps the terminal's background.
         frame.render_widget(Block::new().style(theme::on_canvas(TEXT)), area);
@@ -134,8 +134,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     INPUT_SLOT.set(None);
     ASKED_HINTS.take();
+    let custom_theme = app.custom_theme();
     if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
-        viewer.set_palette(theme::current());
+        viewer.set_palette(theme::current(), custom_theme);
     }
     // Resuming is a screen of its own, as in Codex: nothing of a session behind it.
     if let Some(Dialog::Picker(picker)) = &app.dialog {
@@ -530,11 +531,22 @@ fn border_labels(
     let y = area.bottom() - 1;
     let dim = |style: Style| if idle { theme::fg(FAINT) } else { style };
     let mut left = 0;
-    if app.shell_mode {
-        let label = format!(" {} ", tr!("! Shell", "! Shell"));
+    let label = if app.shell_mode {
+        Some((tr!("! Shell", "! Shell"), YELLOW))
+    } else if app.settings.chrome.vim == Some(true) {
+        Some(if app.vim_normal {
+            (tr!("Normal", "Normal"), BLUE)
+        } else {
+            (tr!("Insert", "Insertion"), BLUE)
+        })
+    } else {
+        None
+    };
+    if let Some((name, color)) = label {
+        let label = format!(" {name} ");
         left = width(&label) + 1;
         frame.render_widget(
-            Paragraph::new(Span::styled(label, theme::bold(YELLOW))),
+            Paragraph::new(Span::styled(label, theme::bold(color))),
             Rect::new(area.x + 2, y, area.width - 4, 1),
         );
     }
@@ -2024,6 +2036,60 @@ fn stop_label() -> &'static str {
 /// and says the engine's rate limit; without it, the status line says it while nothing
 /// else is said there.
 fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
+    use super::chrome::StatusItem::*;
+    let mut line = turn_status_line(app, sidebar, room);
+    let Some(items) = &app.settings.chrome.status_line else {
+        return line;
+    };
+    let folder = app
+        .worktree
+        .as_ref()
+        .map_or_else(|| app.settings.folder.as_path(), |tree| tree.path.as_path());
+    let now = sessions::now_ms();
+    let mut used = line.width();
+    for item in items {
+        if used + 2 >= room {
+            break;
+        }
+        let value = match item {
+            Engine => Some(app.engine_name()),
+            Model => Some(app.model_name()),
+            Effort => app.effort_name(),
+            Mode => Some(app.settings.mode.clone()),
+            Context => app
+                .activity
+                .percent()
+                .map(|value| trf!("context {value}%", "contexte {value} %")),
+            Cost => app.activity.usd.map(activity::dollars),
+            Branch => {
+                if app.ssh_host().is_none() {
+                    branch(folder)
+                } else {
+                    app.worktree.as_ref().and_then(|tree| tree.branch.clone())
+                }
+            }
+            Folder => Some(folder.display().to_string()),
+            Quota => super::status::status_quota(&app.quotas, now).or_else(|| {
+                app.transcript
+                    .limit
+                    .as_deref()
+                    .map(super::status::limit_words)
+            }),
+            Clock => transcript::clock(now),
+        };
+        let Some(value) = value.filter(|value| !value.is_empty() && value != "…") else {
+            continue;
+        };
+        let separator = if used == 0 { " " } else { " · " };
+        let value = super::chrome::safe_text(&value);
+        let text = truncate(&format!("{separator}{value}"), room - used);
+        used += width(&text);
+        line.spans.push(Span::styled(text, theme::fg(TEXT)));
+    }
+    line
+}
+
+fn turn_status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
     if !app.cards.is_empty() || !app.questions.is_empty() {
         return Line::styled(
             tr!(" waiting for your answer", " en attente de ta réponse"),

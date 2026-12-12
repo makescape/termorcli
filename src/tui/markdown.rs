@@ -5,7 +5,7 @@
 //! It is read leniently, as the text comes while it is written: a mark without its pair
 //! stays as it is, and a line that is none of the above is prose.
 use super::find::{self, Matcher};
-use super::theme::{self, FAINT, HEADING, HINT, INLINE_CODE, LINK, MUTED, TEXT};
+use super::theme::{self, FAINT, HINT, INLINE_CODE, LINK, MUTED, TEXT};
 use super::wrap::{truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -742,7 +742,7 @@ pub fn answer_with_find(
         let mut spans = Vec::new();
         if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim_start();
-            inline(title, theme::bold(HEADING), &mut links, &mut spans);
+            inline(title, theme::heading(), &mut links, &mut spans);
             prose(
                 &spans,
                 indent(),
@@ -1075,7 +1075,7 @@ mod tests {
             ["   Comparaison", "   Appelle div ici."]
         );
         let heading = span(&lines, "Comparaison").style;
-        assert_eq!(heading.fg, Some(HEADING));
+        assert_eq!(heading.fg, Some(theme::HEADING));
         assert!(heading.add_modifier.contains(Modifier::BOLD));
         let code = span(&lines, "div").style;
         assert_eq!(code.fg, Some(INLINE_CODE));
