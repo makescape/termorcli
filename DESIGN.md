@@ -684,6 +684,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `Sonnet 5.5`) updates the composer, sidebar and configurable model status segment. The
   confirmed response model supersedes it for the same turn. An explicit next choice still
   appears in the composer, and catalog effort, speed and quota stay sourced independently.
+  The effort picker, composer and sidebar use the harness catalog's `defaultEffort`
+  when the user has left the choice to the model. An absent value stays unknown, even
+  for a familiar model name. An explicit effort always wins.
   After `·` in `FAINT`, the mode is drawn in its colour (*Colours*):
   `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`.
   Plan and yolo tint the whole border (`PLAN_BORDER`,

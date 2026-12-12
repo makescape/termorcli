@@ -4910,26 +4910,10 @@ impl App {
         })
     }
 
-    /// The effort the model runs with when none is chosen: the one the harness gives, else
-    /// for Claude Code the one its documentation states, since Claude Code does not say it
-    /// (code.claude.com/docs/en/model-config, "Adjust effort level": Fable 5.2, Opus 5.5,
-    /// Sonnet 5.5 and Haiku 5.5 run `medium`, Opus 4.7 `xhigh`, the other models `high`).
-    /// Stopgap until the harness lists it: an organisation's own default is not seen.
+    /// The harness resolves aliases and reports the default for this catalog entry.
     fn default_effort(&self) -> Option<String> {
-        let entry = self.model_entry()?;
-        if let Some(effort) = entry["defaultEffort"].as_str() {
-            return Some(effort.to_owned());
-        }
-        if self.family() != Family::Claude || self.efforts().is_empty() {
-            return None;
-        }
-        let effort = match Self::catalog_model_name(entry) {
-            Some("Fable 5.2" | "Opus 5.5" | "Sonnet 5.5" | "Haiku 5.5") => "medium",
-            Some("Opus 4.7") => "xhigh",
-            _ => "high",
-        };
-        Some(effort)
-            .filter(|effort| self.efforts().iter().any(|known| known == effort))
+        self.model_entry()?["defaultEffort"]
+            .as_str()
             .map(str::to_owned)
     }
 
@@ -18041,8 +18025,7 @@ mod tests {
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
     }
 
-    /// With no effort chosen, Claude Code's model runs the effort its documentation states:
-    /// the composer, the sidebar and the list name it rather than "the model's default".
+    /// Only the harness knows which default applies to the selected catalog entry.
     #[test]
     fn claude_s_default_effort_is_named() {
         let mut app = app();
@@ -18050,9 +18033,11 @@ mod tests {
         let levels = json!(["low", "medium", "high", "xhigh", "max"]);
         app.models = vec![
             json!({ "id": "default", "name": "Default (recommended)",
-                    "description": "Opus 5.5 · Best", "efforts": levels }),
-            json!({ "id": "claude-opus-4-7", "name": "Opus 4.7", "efforts": levels }),
-            json!({ "id": "claude-opus-4-6", "name": "Opus 4.6", "efforts": levels }),
+                    "description": "Opus 5.5 · Best", "efforts": levels, "defaultEffort": "medium" }),
+            json!({ "id": "claude-opus-4-7", "name": "Opus 4.7", "efforts": levels, "defaultEffort": "xhigh" }),
+            json!({ "id": "claude-opus-4-6", "name": "Opus 4.6", "efforts": levels, "defaultEffort": "high" }),
+            json!({ "id": "sonnet", "name": "Sonnet 5.5", "efforts": levels, "defaultEffort": null }),
+            json!({ "id": "custom", "name": "Opus 5.5", "efforts": levels, "defaultEffort": "low" }),
             json!({ "id": "haiku-4-5", "name": "Haiku 4.5" }),
         ];
         assert_eq!(app.effort_name().as_deref(), Some("medium"));
@@ -18063,6 +18048,8 @@ mod tests {
         for (model, effort) in [
             ("claude-opus-4-7", Some("xhigh")),
             ("claude-opus-4-6", Some("high")),
+            ("sonnet", None),
+            ("custom", Some("low")),
             ("haiku-4-5", None),
         ] {
             app.settings.model = Some(model.into());
@@ -18079,6 +18066,7 @@ mod tests {
         assert_eq!(picker.choices[0].label, "Défaut du modèle (medium)");
         // Another engine without a default says none.
         app.settings.engine = Some("codex".into());
+        app.models = vec![json!({ "id": "gpt", "efforts": levels })];
         app.settings.effort = None;
         assert_eq!(app.effort_name(), None);
     }
