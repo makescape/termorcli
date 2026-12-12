@@ -703,8 +703,6 @@ pub struct App {
     /// Enter was pressed while where the message goes was read: the input as it was then,
     /// sent by itself once known if the input and the session are still those (`login_checked`).
     pending_send: Option<PendingSend>,
-    /// The engine `/login` was asked for: it goes on once its sign-in is read again.
-    login_after_check: Option<String>,
     /// Readings of the past sessions asked so far (`list_sessions`).
     pub sessions_asked: Cell<u32>,
     sessions_before: Option<i64>,
@@ -1124,7 +1122,6 @@ impl App {
             engines_listed: false,
             engines_error: None,
             pending_send: None,
-            login_after_check: None,
             sessions_asked: Cell::new(0),
             sessions_before: None,
             sessions_loading: false,
@@ -2709,7 +2706,7 @@ impl App {
             Some(Ok(_)) => {}
         }
         if self.bash_harness {
-            return Destination::Failed(tr!("Engine signed out. Use /login or choose a connected engine with /engine.", "Moteur non connecté. Utilise /connexion ou choisis un moteur connecté avec /moteur.").to_owned());
+            return Destination::Failed(tr!("Engine signed out. Use /connect or choose a connected engine with /engine.", "Moteur non connecté. Utilise /connect ou choisis un moteur connecté avec /moteur.").to_owned());
         }
         match &self.listing {
             None => return Destination::Reading,
@@ -2840,9 +2837,12 @@ impl App {
         }
     }
 
-    /// `/login` on `id`: an engine that signs in reads its sign-in again first, since it
-    /// may have changed elsewhere (Claude Code signed out); the sign-in goes on once read.
-    fn choose_login(&mut self, id: &str) {
+    /// Check the selected provider again. Its CLI may have signed in or out
+    /// since the engine list was displayed.
+    fn choose_login(&mut self, id: &str, select_engine: bool) {
+        if self.signing_out {
+            return self.flash(tr!("Signing out…", "Déconnexion en cours…"));
+        }
         if self.bash_harness {
             self.external_login = Some(id.to_owned());
             return;
@@ -2866,11 +2866,14 @@ impl App {
             if self.engines_error.take().is_some() {
                 self.call(Call::Engines, "harness_engines", Value::Null);
             }
-            self.login_after_check = Some(id.to_owned());
-            self.flash(trf!("{name}: checking…", "{name} : vérification…"));
+            self.dialog = Some(Dialog::CheckingLogin {
+                engine: id.to_owned(),
+                name,
+                select_engine,
+            });
             return;
         }
-        self.sign_in(id, None);
+        self.sign_in(id, None, select_engine);
     }
 
     pub fn finished_external_login(&mut self, engine: &str, result: Result<(), String>) {
@@ -2888,6 +2891,12 @@ impl App {
     /// where the next message goes.
     fn login_checked(&mut self) {
         self.keep_sign_ins();
+        // The user can open the list before the account replies arrive.
+        if matches!(&self.dialog, Some(Dialog::Picker(picker))
+            if !picker.inline && matches!(picker.kind, PickerKind::Login | PickerKind::Engine))
+        {
+            self.refresh_picker_choices(self.engine_choices());
+        }
         if let Some(engine) = self.bash_engine_to_check.clone() {
             match self.read_destination(&engine) {
                 Destination::Reading => {}
@@ -2899,7 +2908,9 @@ impl App {
                 Destination::Own | Destination::Cli(_) => {
                     self.bash_engine_to_check = None;
                     if self.task.is_none() || self.can_switch_engine() {
-                        self.select_engine(engine);
+                        if self.settings.engine.as_deref() != Some(&engine) {
+                            self.select_engine(engine);
+                        }
                         if !self.busy {
                             let name = self.engine_name();
                             self.flash(trf!("{name} is selected", "{name} est sélectionné"));
@@ -2911,15 +2922,24 @@ impl App {
                 }
             }
         }
-        if let Some(id) = self.login_after_check.clone() {
-            // Another dialog opened since (another provider's form): the older choice
-            // never replaces it.
-            if self.dialog.is_some() {
-                self.login_after_check = None;
-            // A read that failed leaves the sign-in to the harness, which checks first.
-            } else if self.destination(&id) != Destination::Reading {
-                self.login_after_check = None;
-                self.sign_in(&id, None);
+        if let Some(Dialog::CheckingLogin {
+            engine,
+            select_engine,
+            ..
+        }) = &self.dialog
+        {
+            // Esc or another dialog discards this intent. Never act on a remembered login.
+            if self.read_destination(engine) != Destination::Reading {
+                let (id, select_engine) = (engine.clone(), *select_engine);
+                self.dialog = None;
+                if select_engine && !self.can_switch_engine() {
+                    self.flash(busy());
+                } else if select_engine && (self.signed_in(&id) == Some(true) || self.via_cli(&id))
+                {
+                    self.use_connected_engine(id);
+                } else {
+                    self.sign_in(&id, None, select_engine);
+                }
             }
         }
         // The model list first: a speed kept for the engine waits for it.
@@ -3483,21 +3503,10 @@ impl App {
         if self.signing_out {
             return self.flash(tr!("Signing out…", "Déconnexion en cours…"));
         }
-        let choices = self
-            .engines
-            .iter()
-            .map(|engine| {
-                Choice::new(
-                    engine["id"].as_str().unwrap_or_default(),
-                    engine["name"].as_str().unwrap_or_default(),
-                    &self.engine_hint(engine),
-                )
-            })
-            .collect();
         let mut picker = Picker::new(
             PickerKind::Login,
-            tr!("Sign in to a provider", "Se connecter à un fournisseur"),
-            choices,
+            dialog::command_title("login"),
+            self.engine_choices(),
         );
         picker.empty = Some(tr!(
             "the harness announced no engine",
@@ -3797,7 +3806,7 @@ impl App {
                 .filter(|id| self.openrouter_key_ready(id))
                 .or_else(|| self.key_instance(OPENROUTER).map(str::to_owned));
                 let Some(id) = ready else {
-                    return self.sign_in(OPENROUTER, Some(selection.model));
+                    return self.sign_in(OPENROUTER, Some(selection.model), false);
                 };
                 id
             }
@@ -4139,7 +4148,7 @@ impl App {
 
     /// Signs in to the provider of engine `id` the way it signs in: its page in the
     /// browser, an API key typed here, or its own terminal.
-    fn sign_in(&mut self, id: &str, model: Option<Choice>) {
+    fn sign_in(&mut self, id: &str, model: Option<Choice>, select_engine: bool) {
         let Some(engine) = self
             .engines
             .iter()
@@ -4214,7 +4223,7 @@ impl App {
                 )));
                 self.flash = None;
             } else {
-                self.start_oauth(id, &name, "grok", Some("device"));
+                self.start_oauth(id, &name, "grok", Some("device"), select_engine);
             }
         } else if id == "codex"
             && engine["accounts"] == true
@@ -4254,7 +4263,7 @@ impl App {
                 }
             }
             let mut picker = Picker::new(
-                PickerKind::CodexLogin,
+                PickerKind::CodexLogin { select_engine },
                 tr!("Sign in to Codex", "Connexion à Codex"),
                 choices,
             );
@@ -4274,7 +4283,7 @@ impl App {
         } else if let (true, Some(provider)) =
             (engine["accounts"] == true, engine["provider"].as_str())
         {
-            self.start_oauth(id, &name, provider, None);
+            self.start_oauth(id, &name, provider, None, select_engine);
         } else if (engine["native"] == true || engine["terminalLogin"] == true)
             && engine["enabled"] != false
         {
@@ -4298,12 +4307,20 @@ impl App {
         }
     }
 
-    fn start_oauth(&mut self, engine: &str, name: &str, provider: &str, method: Option<&str>) {
+    fn start_oauth(
+        &mut self,
+        engine: &str,
+        name: &str,
+        provider: &str,
+        method: Option<&str>,
+        select_engine: bool,
+    ) {
         self.flash = None;
         let kind = SignInKind::Browser {
             provider: provider.to_owned(),
         };
         let mut sign_in = SignIn::new(engine, name, kind);
+        sign_in.select_engine = select_engine;
         self.sign_ins += 1;
         sign_in.attempt = self.sign_ins;
         sign_in.device_expected = method.map_or_else(
@@ -4570,6 +4587,10 @@ impl App {
                     self.preferred_keys
                         .insert(open.engine.clone(), id.to_owned());
                 }
+                let connected = sign_in
+                    .as_ref()
+                    .filter(|_| matches!(call, Call::Login(_)) && saved == "connected")
+                    .map(|open| (open.engine.clone(), open.select_engine));
                 let name = sign_in.map(|sign_in| sign_in.name.clone());
                 if name.is_some() {
                     self.dialog = None;
@@ -4582,10 +4603,17 @@ impl App {
                     (_, Some(name)) => trf!("signed in to {name}", "connecté à {name}"),
                     _ => tr!("signed in", "connecté").to_owned(),
                 });
+                // Use the check for this attempt before refreshing the accounts.
+                if let Some((engine, _)) = &connected {
+                    self.reconnect_signed_out_cli(engine);
+                }
                 // A key changes the listing alone; a sign-in, the accounts.
                 match call {
                     Call::KeyAdd(_) => self.refresh_keys(),
                     _ => self.load_accounts(),
+                }
+                if let Some((engine, true)) = connected {
+                    self.use_connected_engine(engine);
                 }
             }
             (Call::Login(_) | Call::KeyAdd(_), Err(error)) => match sign_in {
@@ -4851,14 +4879,18 @@ impl App {
         if picker.kind != PickerKind::Model || picker.inline {
             return;
         }
-        let selected = picker.chosen();
         let choices =
             if self.models_error.is_none() && (self.models_answered || !self.models.is_empty()) {
                 self.model_choices(!picker.model_argument)
             } else {
                 Vec::new()
             };
+        self.refresh_picker_choices(choices);
+    }
+
+    fn refresh_picker_choices(&mut self, choices: Vec<Choice>) {
         if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+            let selected = picker.chosen();
             picker.choices = choices;
             picker.selected = selected
                 .and_then(|choice| picker.visible().iter().position(|row| row.id == choice.id))
@@ -9584,7 +9616,47 @@ impl App {
             && self.engine_switch.is_none()
     }
 
-    /// The session's task goes on the chosen engine with the next message.
+    /// Omitting the instance on a resumed task reuses its journaled CLI
+    /// account. Replace only a login that this check found signed out.
+    fn reconnect_signed_out_cli(&mut self, engine: &str) {
+        if self.settings.engine.as_deref() != Some(engine)
+            || self.task.is_none()
+            || !self.can_switch_engine()
+            || (!self.closed && !self.can_switch_in_place(engine))
+        {
+            return;
+        }
+        let Some(Some(current)) = &self.task_instance else {
+            return;
+        };
+        let checked = self
+            .logins
+            .get(engine)
+            .and_then(|login| login.cli.get(current));
+        if !matches!(checked, Some((_, Some(Ok(false))))) {
+            return;
+        }
+        let managed = self.instances.iter().find(|row| {
+            row["driver"] == engine
+                && row["auth"] == "subscription"
+                && row["default"] == true
+                && row["borrowed"] == false
+                && row["availability"]["state"] == "ready"
+        });
+        if let Some(id) = managed.and_then(|row| row["id"].as_str()) {
+            self.set_task_engine(engine.to_owned(), Some(id.to_owned()));
+        }
+    }
+
+    fn use_connected_engine(&mut self, engine: String) {
+        if !self.can_switch_engine() {
+            return self.flash(busy());
+        }
+        if self.settings.engine.as_deref() != Some(&engine) {
+            self.select_engine(engine);
+        }
+    }
+
     fn select_engine(&mut self, engine: String) {
         self.set_engine(engine);
         self.sync_models();
@@ -9596,15 +9668,25 @@ impl App {
         if self.settings.engine.as_deref() != Some(&engine) {
             self.forget_context();
         }
-        let from = self.task.is_some().then(|| self.engine_name());
-        if self.task.is_some()
+        let instance = self.instance_for(&engine);
+        self.set_task_engine(engine.clone(), instance);
+        self.remember_engine(&engine);
+        self.settings.model = None;
+        self.settings.effort = None;
+        self.recall_choice();
+    }
+
+    fn can_switch_in_place(&self, engine: &str) -> bool {
+        self.task.is_some()
             && !self.closed
             && self.supports("engineSwitchProtocol")
             && !self.settings.workers
             && self.settings.engine.as_deref() != Some("agy")
             && engine != "agy"
-        {
-            let instance = self.instance_for(&engine);
+    }
+
+    fn set_task_engine(&mut self, engine: String, instance: Option<String>) {
+        if self.can_switch_in_place(&engine) {
             if let Some(current) = &self.settings.engine {
                 let previous = self.previous_engine.get_or_insert_with(|| PreviousEngine {
                     id: current.clone(),
@@ -9619,7 +9701,7 @@ impl App {
                     self.previous_engine = None;
                 }
             }
-            self.settings.engine = Some(engine.clone());
+            self.settings.engine = Some(engine);
             self.task_instance = Some(instance);
             let name = self.engine_name();
             self.flash(trf!(
@@ -9627,18 +9709,15 @@ impl App {
                 "{name} recevra le prochain message"
             ));
         } else {
-            self.settings.engine = Some(engine.clone());
+            let from = self.task.is_some().then(|| self.engine_name());
+            self.settings.engine = Some(engine);
             if let Some(from) = from {
-                self.switch_engine(&from);
+                self.switch_engine(&from, instance);
             }
         }
-        self.remember_engine(&engine);
-        self.settings.model = None;
-        self.settings.effort = None;
-        self.recall_choice();
     }
 
-    fn switch_engine(&mut self, from: &str) {
+    fn switch_engine(&mut self, from: &str, instance: Option<String>) {
         let Some(task) = self.task.clone() else {
             return;
         };
@@ -9651,8 +9730,7 @@ impl App {
         if let Some(past) = &mut self.past {
             (past.account, past.instance) = (None, None);
         }
-        self.task_instance =
-            Some(self.instance_for(self.settings.engine.as_deref().unwrap_or_default()));
+        self.task_instance = Some(instance);
         // The conversation says it with the next message, from the journal (`task.engine_changed`).
         let to = self.engine_name();
         self.flash(trf!(
@@ -10492,7 +10570,7 @@ impl App {
 
     fn value_choices(&self, kind: PickerKind) -> Vec<Choice> {
         match kind {
-            PickerKind::Engine => self.engine_choices(),
+            PickerKind::Engine | PickerKind::Login => self.engine_choices(),
             PickerKind::Model => self.model_choices(false),
             PickerKind::Effort => self
                 .efforts()
@@ -12753,6 +12831,12 @@ impl App {
                 }
                 return;
             }
+            Some(Dialog::CheckingLogin { .. }) => {
+                if action == Some(KeyAction::Cancel) {
+                    self.dialog = None;
+                }
+                return;
+            }
             Some(Dialog::Notice { .. }) => {
                 if matches!(action, Some(KeyAction::Cancel | KeyAction::Submit)) {
                     self.dialog = None;
@@ -13032,19 +13116,15 @@ impl App {
             )),
             PickerKind::ReviewCommit => self.run_review(&format!("Git commit {}.", choice.id)),
             PickerKind::ReviewCustom => {}
-            // A newer choice replaces one still waiting for its read.
-            PickerKind::Login => {
-                self.login_after_check = None;
-                self.choose_login(&choice.id);
-            }
-            PickerKind::CodexLogin => match choice.id.as_str() {
+            PickerKind::Login => self.choose_login(&choice.id, false),
+            PickerKind::CodexLogin { select_engine } => match choice.id.as_str() {
                 "browser" | "device" => {
-                    self.start_oauth("codex", "Codex", "chatgpt", Some(&choice.id))
+                    self.start_oauth("codex", "Codex", "chatgpt", Some(&choice.id), select_engine)
                 }
                 _ => self.flash(crate::doctor::via_cli("codex")),
             },
             PickerKind::GrokLogin => match choice.id.as_str() {
-                "device" => self.start_oauth("grok", "Grok", "grok", Some("device")),
+                "device" => self.start_oauth("grok", "Grok", "grok", Some("device"), false),
                 "cli" => self.flash(crate::doctor::via_cli("grok")),
                 _ => {}
             },
@@ -13088,11 +13168,6 @@ impl App {
             PickerKind::Engine if choice.id == OPENAI_COMPATIBLE && !self.bash_harness => {
                 self.open_endpoints();
             }
-            PickerKind::Engine if self.settings.engine.as_deref() == Some(choice.id.as_str()) => {
-                if self.bash_engine_to_check.take().is_some() {
-                    self.pending_send = None;
-                }
-            }
             PickerKind::Engine => {
                 if self.bash_engine_to_check.take().is_some() {
                     self.pending_send = None;
@@ -13101,8 +13176,8 @@ impl App {
                 if engine.is_some_and(|engine| engine["enabled"] == false) {
                     let message = if self.bash_harness {
                         trf!(
-                            "{}: install its CLI, then use /login",
-                            "{} : installe son CLI, puis utilise /connexion",
+                            "{}: install its CLI, then use /connect",
+                            "{} : installe son CLI, puis utilise /connect",
                             choice.label
                         )
                     } else {
@@ -13124,14 +13199,28 @@ impl App {
                     ));
                     return;
                 }
+                if engine.is_some_and(|one| {
+                    one["accounts"] == true && one["api"] != true && one["provider"].is_string()
+                }) && self.signed_in(&choice.id) != Some(true)
+                    && !self.via_cli(&choice.id)
+                {
+                    return self.choose_login(&choice.id, true);
+                }
+                if self.settings.engine.as_deref() == Some(choice.id.as_str()) {
+                    return self.toast(trf!(
+                        "{} is already selected",
+                        "{} est déjà sélectionné",
+                        choice.label
+                    ));
+                }
                 let no_key = engine.is_some_and(|engine| engine["api"] == true)
                     && self.key_instance(&choice.id).is_none();
                 let signed_out =
                     self.signed_in(&choice.id) == Some(false) && !self.via_cli(&choice.id);
                 if signed_out || no_key {
                     self.flash(trf!(
-                        "{}: not signed in, its turns will be refused: /login",
-                        "{} : non connecté, ses tours seront refusés : /connexion",
+                        "{}: not signed in, its turns will be refused: /connect",
+                        "{} : non connecté, ses tours seront refusés : /connect",
                         choice.label
                     ));
                 }
@@ -13432,8 +13521,11 @@ impl App {
                 }
             }
             KeyCode::Enter if values => {
+                let bare_engine = matches!(kind, PickerKind::Engine | PickerKind::Login)
+                    && picker.filter.is_empty()
+                    && picker.selected == 0;
                 self.dialog = None;
-                if let Some(choice) = chosen {
+                if let Some(choice) = chosen.filter(|_| !bare_engine) {
                     let line = self.editor.take();
                     if let Some(command) = dialog::command_of(dialog::slash_parts(&line).0) {
                         self.open_slash_command(command, &choice.id);
@@ -14806,8 +14898,9 @@ mod tests {
         );
         // /login reads the sign-in again first, then says where it comes from.
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
-        assert!(app.dialog.is_none());
-        assert_eq!(app.flash_text(), Some("Claude Code : vérification…"));
+        assert!(
+            matches!(&app.dialog, Some(Dialog::CheckingLogin {engine, select_engine:false,..}) if engine=="claude")
+        );
         account(&mut app, 2, Ok(json!({ "connected": false })));
         listing(&mut app, Ok(cli_listing()));
         cli_account(
@@ -14834,7 +14927,7 @@ mod tests {
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
         account(&mut app, 2, Ok(json!({ "connected": false })));
         listing(&mut app, Ok(cli_listing()));
-        assert!(app.dialog.is_none());
+        assert!(matches!(app.dialog, Some(Dialog::CheckingLogin { .. })));
         cli_account(&mut app, 1, Ok(json!({ "connected": false })));
         assert_eq!(sign_in(&app).provider(), Some("claude"));
     }
@@ -15209,8 +15302,12 @@ mod tests {
             Ok(json!([{ "id": "gpt-sol" }])),
         ));
         assert_eq!(app.models.len(), 1);
-        // Claude is still read: Codex's list is gone, and its late answer with it.
+        // Keep Codex until Claude is ready, then drop its list and any late answer.
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert_eq!(app.models.len(), 1);
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
         assert!(app.models.is_empty());
         app.update(Msg::Reply(
             Call::Models(codex),
@@ -15604,6 +15701,9 @@ mod tests {
         // Signed in somewhere: everything is read again, then Claude is picked meanwhile.
         app.load_accounts();
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert!(matches!(app.dialog, Some(Dialog::CheckingLogin { .. })));
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
         assert!(app.models.is_empty());
         app.update(Msg::Reply(
             Call::Models(codex),
@@ -15776,12 +15876,17 @@ mod tests {
         );
     }
 
-    fn grok_login_fixture(borrowed: bool, methods: Value) -> App {
+    fn with_grok(methods: Value) -> App {
         let mut app = app();
         app.engines.push(json!({
             "id": "grok", "name": "Grok", "provider": "grok",
             "accounts": true, "loginMethods": methods,
         }));
+        app
+    }
+
+    fn grok_login_fixture(borrowed: bool, methods: Value) -> App {
+        let mut app = with_grok(methods);
         let index = app.engines.len() - 1;
         app.pick(PickerKind::Login, Choice::new("grok", "Grok", ""));
         account(
@@ -15791,6 +15896,280 @@ mod tests {
         );
         listing(&mut app, Ok(json!([])));
         app
+    }
+
+    fn grok_account(app: &mut App, connected: bool) {
+        let index = app
+            .engines
+            .iter()
+            .position(|row| row["id"] == "grok")
+            .unwrap();
+        account(app, index, Ok(json!({"connected":connected})));
+        listing(app, Ok(json!([])));
+    }
+
+    #[test]
+    fn connect_engine_rechecks_the_current_signed_out_engine_in_one_enter() {
+        for pasted in [false, true] {
+            let mut app = with_grok(json!(["device"]));
+            app.settings.engine = Some("grok".into());
+            app.settings.model = Some("grok-4.7-build-fast".into());
+            grok_account(&mut app, false);
+            app.sent.borrow_mut().clear();
+            if pasted {
+                app.update(Msg::Term(Event::Paste("/moteur Grok".into())));
+            } else {
+                type_text(&mut app, "/engine grok");
+                assert!(picker_of(&app).inline);
+            }
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.editor.is_empty());
+            assert!(
+                !matches!(&app.dialog, Some(Dialog::Picker(p)) if p.kind == PickerKind::Engine)
+            );
+            assert_eq!(
+                calls_of(&app, "harness_account"),
+                [json!({"provider":"grok"})]
+            );
+            grok_account(&mut app, false);
+            assert!(sign_in(&app).device_expected);
+            assert_eq!(
+                calls_of(&app, "harness_login"),
+                [json!({"provider":"grok","loginMethod":"device"})]
+            );
+            assert_eq!(app.settings.model.as_deref(), Some("grok-4.7-build-fast"));
+            assert!(calls_of(&app, "harness_start").is_empty());
+        }
+    }
+
+    #[test]
+    fn connect_engine_aliases_choose_a_provider_without_switching_the_conversation() {
+        for cmd in ["/connect", "/connexion", "/signin", "/login"] {
+            let mut app = with_grok(json!(["device"]));
+            grok_account(&mut app, false);
+            type_text(&mut app, cmd);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(picker_of(&app).kind, PickerKind::Login, "{cmd}");
+            type_text(&mut app, "grok");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            grok_account(&mut app, false);
+            let attempt = sign_in(&app).attempt;
+            app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            assert!(calls_of(&app, "harness_start").is_empty());
+        }
+    }
+
+    #[test]
+    fn connect_engine_switch_waits_for_matching_login_and_ignores_a_cancelled_result() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, false);
+        for line in ["/connect grok", "/engine grok"] {
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            grok_account(&mut app, false);
+            let attempt = sign_in(&app).attempt;
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            grok_account(&mut app, false);
+        }
+        type_text(&mut app, "/engine");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "grok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        grok_account(&mut app, false);
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+        assert_eq!(app.settings.engine.as_deref(), Some("grok"));
+        assert!(calls_of(&app, "harness_start").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_replaces_an_expired_cli_only_after_sign_in_on_the_same_task() {
+        for (command, live, instance, cli_connected, expected) in [
+            ("/connect grok", false, "grok-cli", false, "grok"),
+            ("/engine grok", true, "grok-cli", false, "grok"),
+            ("/connect grok", false, "grok-cli", true, "grok-cli"),
+            ("/connect grok", false, "grok-named", false, "grok-named"),
+        ] {
+            let mut app = with_grok(json!(["device"]));
+            let task = "desk-grok";
+            let account_id = if instance == "grok-cli" {
+                "cli"
+            } else {
+                "named"
+            };
+            let history = json!([{"kind":"task.created", "taskId":task, "tsMs":10,
+                "payload":{"repo":"/projets/demo","engine":"grok","instance":instance,
+                    "account":account_id,"inPlace":true}}]);
+            if live {
+                app.status["engineSwitchProtocol"] = json!(1);
+                app.states.insert(task.into(), "idle".into());
+            }
+            app.open_past(sessions::read(&history, &json!([])).remove(0));
+            app.settings.model = Some("grok-4.7-build-fast".into());
+            app.settings.effort = Some("high".into());
+            let instances = json!([
+                {"id":"grok-cli","driver":"grok","auth":"subscription","borrowed":true,
+                    "default":false,"availability":{"state":"ready"}},
+                {"id":"grok-named","driver":"grok","auth":"subscription","borrowed":false,
+                    "default":false,"availability":{"state":"ready"}},
+                {"id":"grok","driver":"grok","auth":"subscription","borrowed":false,
+                    "default":true,"availability":{"state":"ready"}}
+            ]);
+            let at = app.engines.len() - 1;
+            type_text(&mut app, command);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            account(&mut app, at, Ok(json!({"connected":false})));
+            listing(&mut app, Ok(instances));
+            cli_account(&mut app, 0, Ok(json!({"connected":cli_connected})));
+            if cli_connected {
+                assert_eq!(picker_of(&app).kind, PickerKind::GrokLogin);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert_eq!(app.instance().as_deref(), Some(instance));
+            let attempt = sign_in(&app).attempt;
+            app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+            assert_eq!(app.settings.model.as_deref(), Some("grok-4.7-build-fast"));
+            assert_eq!(app.settings.effort.as_deref(), Some("high"));
+            for method in [
+                "harness_send",
+                "harness_resume",
+                "harness_start",
+                "harness_close",
+            ] {
+                assert!(calls_of(&app, method).is_empty());
+            }
+            send_text(&mut app, "continue");
+            let sent = calls_of(
+                &app,
+                if live {
+                    "harness_send"
+                } else {
+                    "harness_resume"
+                },
+            );
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["taskId"], task);
+            assert_eq!(sent[0]["engine"], "grok");
+            assert_eq!(sent[0]["instance"], expected);
+            if instance == expected {
+                assert_eq!(sent[0]["account"], account_id);
+            } else {
+                assert!(sent[0].get("account").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn connect_engine_picker_keeps_the_highlight_and_updates_sign_in_in_place() {
+        let mut app = claude_app();
+        type_text(&mut app, "/connect");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "clau");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "claude");
+        reads_find_the_cli(&mut app);
+        let picker = picker_of(&app);
+        assert_eq!(picker.filter, "clau");
+        let choice = picker.chosen().unwrap();
+        assert_eq!(choice.id, "claude");
+        assert!(choice.hint.contains(crate::doctor::via_cli("claude")));
+        assert!(calls_of(&app, "harness_login").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_uses_a_login_restored_during_the_check_without_another_prompt() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, false);
+        type_text(&mut app, "/engine grok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        grok_account(&mut app, true);
+        assert_eq!(app.settings.engine.as_deref(), Some("grok"));
+        assert!(app.dialog.is_none());
+        assert!(calls_of(&app, "harness_login").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_codex_method_switches_only_when_the_login_succeeds() {
+        for success in [false, true] {
+            let mut app = claude_app();
+            app.engines[1]["loginMethods"] = json!(["browser", "device"]);
+            type_text(&mut app, "/engine codex");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            account(&mut app, 1, Ok(json!({"connected":false})));
+            listing(&mut app, Ok(json!([])));
+            assert_eq!(
+                picker_of(&app).kind,
+                PickerKind::CodexLogin {
+                    select_engine: true
+                }
+            );
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let attempt = sign_in(&app).attempt;
+            assert!(sign_in(&app).device_expected);
+            assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+            let result = if success {
+                Ok(json!("connected"))
+            } else {
+                Err("refused".into())
+            };
+            app.update(Msg::Reply(Call::Login(attempt), result));
+            if success {
+                assert!(app.dialog.is_none());
+                assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            } else {
+                assert_eq!(sign_in(&app).error.as_deref(), Some("refused"));
+                assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+            }
+            assert!(calls_of(&app, "harness_start").is_empty());
+        }
+    }
+
+    #[test]
+    fn connect_engine_cancel_during_account_check_never_opens_a_late_login() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, false);
+        type_text(&mut app, "/connect grok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_some() && app.editor.is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        grok_account(&mut app, false);
+        assert!(app.dialog.is_none());
+        assert!(calls_of(&app, "harness_login").is_empty());
+        assert!(calls_of(&app, "harness_start").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_completions_preserve_bare_commands_and_unmatched_arguments() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, true);
+        for line in [
+            "/engine ",
+            "/connect ",
+            "/engine nowhere",
+            "/connect nowhere",
+        ] {
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let picker = picker_of(&app);
+            assert!(!picker.inline);
+            assert_eq!(picker.filter, line.split_once(' ').unwrap().1);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        }
+        type_text(&mut app, "/engine gr");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/engine grok");
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.engine.as_deref(), Some("grok"));
+        assert!(app.dialog.is_none() && app.editor.is_empty());
+        assert!(calls_of(&app, "harness_login").is_empty());
     }
 
     #[test]
@@ -15931,7 +16310,12 @@ mod tests {
             let Some(Dialog::Picker(picker)) = &mut app.dialog else {
                 panic!("no method picker")
             };
-            assert_eq!(picker.kind, PickerKind::CodexLogin);
+            assert_eq!(
+                picker.kind,
+                PickerKind::CodexLogin {
+                    select_engine: false
+                }
+            );
             assert_eq!(
                 picker.choices[0].id,
                 if borrowed { "cli" } else { "browser" }
@@ -16777,8 +17161,6 @@ mod tests {
         assert_eq!(calls_of(&app, "harness_provider_endpoint_add").len(), 2);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.open_slash_command("engine", OPENAI_COMPATIBLE);
-        assert_eq!(picker_of(&app).chosen().unwrap().id, OPENAI_COMPATIBLE);
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(picker_of(&app).kind, PickerKind::Endpoints);
         listing(
             &mut app,
@@ -16950,9 +17332,7 @@ mod tests {
         app.editor.set("/engine openrouter".into());
         app.sent.borrow_mut().clear();
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(picker_of(&app).chosen().unwrap().id, OPENROUTER);
-        assert!(calls_of(&app, "harness_model_catalog").is_empty());
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        // An explicit engine opens the catalog directly.
         assert!(app.editor.text().is_empty());
         assert_eq!(picker_of(&app).kind, PickerKind::OpenRouterModels);
         assert_eq!(
@@ -19903,13 +20283,13 @@ mod tests {
         // then the names that start so, then a word of a description.
         type_text(&mut app, "/mo");
         assert_eq!(app.editor.text(), "/mo");
-        assert_eq!(shown(&app), ["/model", "/engine", "/doctor"]);
+        assert_eq!(shown(&app), ["/model", "/engine", "/connect", "/doctor"]);
         type_text(&mut app, "de");
         assert_eq!(shown(&app).first().map(String::as_str), Some("/model"));
         // Backspace narrows less, and over the slash closes the menu.
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
-        assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 3));
+        assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 4));
         // Tab completes the name selected, to be run by Enter.
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -21841,7 +22221,7 @@ mod tests {
     fn slash_values_preselect_the_modal_choice_and_tab_completes_in_the_menu() {
         let mut app = app();
         with_models(&mut app);
-        for line in ["/modele gpt-sol", "/effort high", "/engine codex"] {
+        for line in ["/modele gpt-sol", "/effort high"] {
             app.editor.set(line.into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             let expected = line.split_once(' ').unwrap().1;
@@ -21849,6 +22229,10 @@ mod tests {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(app.editor.is_empty() && app.dialog.is_none(), "{line}");
         }
+        app.editor.set("/engine codex".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.editor.is_empty());
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
         // Switching engine recalls its settings, so choose the model and effort again.
         app.editor.set("/model GPT-Luna".into());
         with_models(&mut app);
@@ -22366,7 +22750,9 @@ mod tests {
             Destination::Failed(_)
         ));
 
-        app.choose_login("codex");
+        type_text(&mut app, "/connect codex");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.editor.is_empty());
         assert_eq!(app.external_login.take().as_deref(), Some("codex"));
         app.finished_external_login("codex", Ok(()));
         assert_eq!(app.settings.engine.as_deref(), Some("claude"));
@@ -22395,6 +22781,13 @@ mod tests {
         assert_eq!(app.read_destination("codex"), Destination::Own);
         assert_eq!(app.settings.engine.as_deref(), Some("codex"));
         assert_eq!(app.settings.mode, PLAN);
+
+        app.settings.model = Some("current-model".into());
+        app.editor.take();
+        type_text(&mut app, "/engine codex");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        account(&mut app, 1, Ok(json!({"connected":true})));
+        assert_eq!(app.settings.model.as_deref(), Some("current-model"));
     }
 
     #[test]

@@ -34,9 +34,11 @@ pub enum PickerKind {
     File,
     /// What to copy from the last answer (`/copy`).
     Copy,
-    /// The provider to sign in to (`/login`).
+    /// The provider to sign in to (`/connect`).
     Login,
-    CodexLogin,
+    CodexLogin {
+        select_engine: bool,
+    },
     GrokLogin,
     Logout,
     OpenRouterModels,
@@ -328,6 +330,12 @@ pub enum Dialog {
     },
     Find,
     LoadingSessions,
+    /// Only this open dialog may continue an account check into a sign-in.
+    CheckingLogin {
+        engine: String,
+        name: String,
+        select_engine: bool,
+    },
     /// The MCP servers panel (`/mcp`, `/mcps`): its state is `App::mcps`.
     Mcp,
     SignIn(SignIn),
@@ -456,6 +464,8 @@ pub struct EndpointForm {
 pub struct SignIn {
     pub engine: String,
     pub name: String,
+    /// A sign-in requested by an engine change must succeed before the switch.
+    pub select_engine: bool,
     pub kind: SignInKind,
     /// The page of the sign-in, once the harness has it: to open by hand when no
     /// browser opened.
@@ -493,6 +503,7 @@ impl SignIn {
         Self {
             engine: engine.to_owned(),
             name: name.to_owned(),
+            select_engine: false,
             kind,
             url: None,
             input: String::new(),
@@ -670,8 +681,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "login",
-            tr!("Sign in to a provider", "Se connecter à un fournisseur"),
-            "/login",
+            tr!(
+                "Connect or reconnect an engine",
+                "Connecter ou reconnecter un moteur"
+            ),
+            "/connect",
         ),
         (
             "logout",
@@ -784,7 +798,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("add-dir", &["add-dir", "ajouter-dossier"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
-    ("login", &["login", "connexion", "signin"]),
+    ("login", &["connect", "login", "connexion", "signin"]),
     (
         "logout",
         &["logout", "deconnexion", "déconnexion", "signout"],
@@ -924,7 +938,7 @@ pub fn slash_parts(line: &str) -> (&str, Option<&str>) {
 /// What a slash command takes after its name, as the menu of `/` hints it.
 pub fn slash_argument(id: &str) -> Option<&'static str> {
     Some(match id {
-        "engine" => tr!("[engine]", "[moteur]"),
+        "engine" | "login" => tr!("[engine]", "[moteur]"),
         "model" => tr!("[model]", "[modèle]"),
         "effort" => tr!("[effort]", "[effort]"),
         "lang" => tr!("[language]", "[langue]"),
@@ -966,6 +980,7 @@ pub fn palette_section(id: &str) -> &'static str {
 pub fn value_kind(id: &str) -> Option<PickerKind> {
     Some(match id {
         "engine" => PickerKind::Engine,
+        "login" => PickerKind::Login,
         "model" => PickerKind::Model,
         "effort" => PickerKind::Effort,
         "lang" => PickerKind::Lang,
@@ -1076,6 +1091,8 @@ mod tests {
                     ("/models", "model"),
                     ("/engine", "engine"),
                     ("/moteur", "engine"),
+                    ("/connect", "login"),
+                    ("/signin", "login"),
                     ("/help", "help"),
                     ("/aide", "help"),
                     ("/quit", "quit"),

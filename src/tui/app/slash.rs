@@ -1,5 +1,5 @@
-//! Both a completed slash menu and a whole line (paste, history, alias) open the
-//! same dialog. Direct keyboard actions still use App::command.
+//! Inline completions and whole lines (paste, history, aliases) take the same
+//! command path. Direct keyboard actions still use App::command.
 use super::dialog::{ArgumentRequest, Arguments};
 use super::{
     dialog, edit_line, App, Choice, Confirmation, Dialog, Editor, KeyAction, KeyEvent, PickerKind,
@@ -148,6 +148,14 @@ impl App {
                         .position(|row| row.label.to_lowercase() == value.to_lowercase())
                 });
             if let Some(at) = selected {
+                // Enter already accepted this engine. Go straight to its own
+                // flow, preserving the same guards as a click in the picker.
+                if matches!(picker.kind, PickerKind::Engine | PickerKind::Login) {
+                    let (kind, choice) = (picker.kind, picker.choices[at].clone());
+                    self.dialog = None;
+                    self.pick(kind, choice);
+                    return;
+                }
                 picker.selected = at;
             } else {
                 picker.filter = value.to_owned();
